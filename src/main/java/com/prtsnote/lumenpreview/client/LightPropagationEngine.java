@@ -4,23 +4,28 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Zero-allocation flat-array BFS light propagator with decoupled propagation domains.
+ * Zero-allocation Dial-bucket (descending light 15..1) BFS propagator with decoupled propagation domains.
  *
- * - Candidate BFS is always centered on the candidate lamp itself with radius = (emission - 1) <= 14,
- *   so light is NEVER clipped by previewRadius (even when previewRadius = 4 and scanning Y+5).
- * - Ghost BFS propagates each potentially contributing ghost lamp inside its OWN full (emission - 1)
- *   scratch grid and max-merges the intersection into the expanded ghost sample cache.
- *   A ghost lamp outside the sample box (e.g. X=21 while previewRadius=16) still contributes accurately.
+ * - Candidate BFS is always centered on the candidate lamp itself with radius = max(1, emission - 1) <= 14.
+ * - Ghost BFS runs ALL contributing ghost lamps together in a SINGLE multi-source Dial-bucket pass
+ *   inside the tight unclipped propagation box [gMin - 14, gMax + 14], guaranteeing:
+ *   1. Exact mathematical equivalence to independent per-lamp propagation (no clipping at box edges).
+ *   2. Each cell is expanded at most ONCE even with water/leaves and 64 overlapping dense lamps.
  */
 public final class LightPropagationEngine {
     public static final int MAX_RADIUS = 24;
-    private static final int MAX_LIGHT_REACH = 14; // emission 15 reaches at most 14 Manhattan steps with value 1
+    public static final int MAX_VERTICAL_SCAN = 12;
+    private static final int MAX_LIGHT_REACH = 14;
     private static final int SCRATCH_SIDE = MAX_LIGHT_REACH * 2 + 1; // 29
     private static final int SCRATCH_VOLUME = SCRATCH_SIDE * SCRATCH_SIDE * SCRATCH_SIDE; // 24,389
 
-    private static final int MAX_GHOST_SAMPLE_RADIUS = MAX_RADIUS + 4; // 28
+    private static final int MAX_GHOST_SAMPLE_RADIUS = Math.max(MAX_RADIUS, MAX_VERTICAL_SCAN + 1) + 4; // 28
     private static final int MAX_GHOST_SAMPLE_SIDE = MAX_GHOST_SAMPLE_RADIUS * 2 + 1; // 57
     private static final int MAX_GHOST_SAMPLE_VOLUME = MAX_GHOST_SAMPLE_SIDE * MAX_GHOST_SAMPLE_SIDE * MAX_GHOST_SAMPLE_SIDE; // 185,193
+
+    private static final int MAX_PROP_RADIUS = MAX_GHOST_SAMPLE_RADIUS + MAX_LIGHT_REACH; // 42
+    private static final int MAX_PROP_SIDE = MAX_PROP_RADIUS * 2 + 1; // 85
+    private static final int MAX_PROP_VOLUME = MAX_PROP_SIDE * MAX_PROP_SIDE * MAX_PROP_SIDE; // 614,125
 
     private static final int[] DIR_X = {0, 0, 0, 0, -1, 1};
     private static final int[] DIR_Y = {-1, 1, 0, 0, 0, 0};
@@ -50,7 +55,7 @@ public final class LightPropagationEngine {
         }
     }
 
-    // Ghost merged sample cache
+    // Ghost sample output cache
     private int ghostOriginX, ghostOriginY, ghostOriginZ, ghostRadius, ghostSide, ghostSideSq;
     private final byte[] ghostLight = new byte[MAX_GHOST_SAMPLE_VOLUME];
     private final int[] ghostStamp = new int[MAX_GHOST_SAMPLE_VOLUME];
@@ -62,12 +67,15 @@ public final class LightPropagationEngine {
     private final int[] candidateStamp = new int[SCRATCH_VOLUME];
     private int currentCandidateStamp = 1;
 
-    // Reusable per-lamp scratch buffers (never clipped by display radius!)
-    private final byte[] scratchLight = new byte[SCRATCH_VOLUME];
-    private final int[] scratchStamp = new int[SCRATCH_VOLUME];
-    private int currentScratchStamp = 1;
-    private final int[] queue = new int[SCRATCH_VOLUME * 2];
-    private final boolean[] inQueue = new boolean[SCRATCH_VOLUME];
+    // Multi-source Dial-bucket propagation workspace
+    private final byte[] propLight = new byte[MAX_PROP_VOLUME];
+    private final int[] propStamp = new int[MAX_PROP_VOLUME];
+    private final int[] expandedStamp = new int[MAX_PROP_VOLUME];
+    private int currentPropStamp = 1;
+
+    private final int[] bucketHead = new int[16];
+    private final int[] nodeCell = new int[MAX_PROP_VOLUME * 2];
+    private final int[] nodeNext = new int[MAX_PROP_VOLUME * 2];
 
     public void configureGhost(int originX, int originY, int originZ, int sampleRadius) {
         this.ghostOriginX = originX;
@@ -115,19 +123,19 @@ public final class LightPropagationEngine {
         }
     }
 
-    private int nextScratchStamp() {
-        currentScratchStamp++;
-        if (currentScratchStamp == Integer.MAX_VALUE) {
-            Arrays.fill(scratchStamp, 0);
-            currentScratchStamp = 1;
+    private int nextPropStamp() {
+        currentPropStamp++;
+        if (currentPropStamp == Integer.MAX_VALUE) {
+            Arrays.fill(propStamp, 0);
+            Arrays.fill(expandedStamp, 0);
+            currentPropStamp = 1;
         }
-        return currentScratchStamp;
+        return currentPropStamp;
     }
 
     /**
-     * Propagates every ghost lamp whose reach sphere can intersect the ghost sample box.
-     * Each lamp propagates in its own unclipped (emission - 1) grid centered on itself,
-     * then max-merges into ghostLight[].
+     * Propagates all potentially contributing ghost lamps together in a SINGLE unclipped
+     * Dial-bucket BFS pass, then copies the intersection into ghostLight[].
      */
     public void propagateGhostSources(WorldLightView world, List<LightSourcePoint> sources) {
         clearGhost();
@@ -142,6 +150,18 @@ public final class LightPropagationEngine {
         int gMinZ = ghostOriginZ - ghostRadius;
         int gMaxZ = ghostOriginZ + ghostRadius;
 
+        int maxBoundX0 = gMinX - MAX_LIGHT_REACH;
+        int maxBoundX1 = gMaxX + MAX_LIGHT_REACH;
+        int maxBoundY0 = gMinY - MAX_LIGHT_REACH;
+        int maxBoundY1 = gMaxY + MAX_LIGHT_REACH;
+        int maxBoundZ0 = gMinZ - MAX_LIGHT_REACH;
+        int maxBoundZ1 = gMaxZ + MAX_LIGHT_REACH;
+
+        int pMinX = Integer.MAX_VALUE, pMaxX = Integer.MIN_VALUE;
+        int pMinY = Integer.MAX_VALUE, pMaxY = Integer.MIN_VALUE;
+        int pMinZ = Integer.MAX_VALUE, pMaxZ = Integer.MIN_VALUE;
+        boolean anyActive = false;
+
         for (int i = 0; i < sources.size(); i++) {
             LightSourcePoint src = sources.get(i);
             int em = Math.min(15, src.emission);
@@ -149,68 +169,97 @@ public final class LightPropagationEngine {
                 continue;
             }
             int reach = em - 1;
-            // Exact bounding-box overlap check: skip lamps strictly too far to ever reach the sample box.
             if (src.x + reach < gMinX || src.x - reach > gMaxX
                     || src.y + reach < gMinY || src.y - reach > gMaxY
                     || src.z + reach < gMinZ || src.z - reach > gMaxZ) {
                 continue;
             }
+            anyActive = true;
+            pMinX = Math.min(pMinX, Math.max(maxBoundX0, src.x - reach));
+            pMaxX = Math.max(pMaxX, Math.min(maxBoundX1, src.x + reach));
+            pMinY = Math.min(pMinY, Math.max(maxBoundY0, src.y - reach));
+            pMaxY = Math.max(pMaxY, Math.min(maxBoundY1, src.y + reach));
+            pMinZ = Math.min(pMinZ, Math.max(maxBoundZ0, src.z - reach));
+            pMaxZ = Math.max(pMaxZ, Math.min(maxBoundZ1, src.z + reach));
+        }
 
-            if (reach == 0) {
-                writeGhostMax(src.x, src.y, src.z, em);
+        if (!anyActive) {
+            return;
+        }
+
+        int pSideX = pMaxX - pMinX + 1;
+        int pSideY = pMaxY - pMinY + 1;
+        int pSideZ = pMaxZ - pMinZ + 1;
+        int pSliceXZ = pSideX * pSideZ;
+
+        int stamp = nextPropStamp();
+        Arrays.fill(bucketHead, -1);
+        int nodeCount = 0;
+        int maxLight = 0;
+
+        for (int i = 0; i < sources.size(); i++) {
+            LightSourcePoint src = sources.get(i);
+            int em = Math.min(15, src.emission);
+            if (em <= 0) {
                 continue;
             }
+            int reach = em - 1;
+            if (src.x + reach < gMinX || src.x - reach > gMaxX
+                    || src.y + reach < gMinY || src.y - reach > gMaxY
+                    || src.z + reach < gMinZ || src.z - reach > gMaxZ) {
+                continue;
+            }
+            if (src.x < pMinX || src.x > pMaxX || src.y < pMinY || src.y > pMaxY || src.z < pMinZ || src.z > pMaxZ) {
+                continue;
+            }
+            int idx = (src.y - pMinY) * pSliceXZ + (src.z - pMinZ) * pSideX + (src.x - pMinX);
+            int existing = propStamp[idx] == stamp ? (propLight[idx] & 0xFF) : 0;
+            if (em > existing) {
+                propStamp[idx] = stamp;
+                propLight[idx] = (byte) em;
+                if (em > 1 && nodeCount < nodeCell.length) {
+                    nodeCell[nodeCount] = idx;
+                    nodeNext[nodeCount] = bucketHead[em];
+                    bucketHead[em] = nodeCount++;
+                }
+                if (em > maxLight) {
+                    maxLight = em;
+                }
+            }
+        }
 
-            int side = reach * 2 + 1;
-            int sideSq = side * side;
-            int stamp = nextScratchStamp();
-            int seedIdx = reach * sideSq + reach * side + reach;
-            scratchStamp[seedIdx] = stamp;
-            scratchLight[seedIdx] = (byte) em;
-            inQueue[seedIdx] = true;
-            queue[0] = seedIdx;
+        runDialBuckets(world, propLight, propStamp, expandedStamp, stamp,
+                pMinX, pMinY, pMinZ, pSideX, pSideY, pSideZ, pSliceXZ, maxLight, nodeCount);
 
-            drainQueue(world, scratchLight, scratchStamp, stamp,
-                    src.x, src.y, src.z, reach, side, sideSq, 0, 1, queue.length);
+        // Copy intersection [cMin..cMax] into ghostLight[]
+        int cMinX = Math.max(gMinX, pMinX);
+        int cMaxX = Math.min(gMaxX, pMaxX);
+        int cMinY = Math.max(gMinY, pMinY);
+        int cMaxY = Math.min(gMaxY, pMaxY);
+        int cMinZ = Math.max(gMinZ, pMinZ);
+        int cMaxZ = Math.min(gMaxZ, pMaxZ);
 
-            // Merge intersection with the ghost sample box
-            int minWx = Math.max(gMinX, src.x - reach);
-            int maxWx = Math.min(gMaxX, src.x + reach);
-            int minWy = Math.max(gMinY, src.y - reach);
-            int maxWy = Math.min(gMaxY, src.y + reach);
-            int minWz = Math.max(gMinZ, src.z - reach);
-            int maxWz = Math.min(gMaxZ, src.z + reach);
-
-            for (int wy = minWy; wy <= maxWy; wy++) {
-                int sly = wy - src.y + reach;
-                int gly = wy - ghostOriginY + ghostRadius;
-                int sYOff = sly * sideSq;
-                int gYOff = gly * ghostSideSq;
-                for (int wz = minWz; wz <= maxWz; wz++) {
-                    int slz = wz - src.z + reach;
-                    int glz = wz - ghostOriginZ + ghostRadius;
-                    int sZOff = sYOff + slz * side;
-                    int gZOff = gYOff + glz * ghostSide;
-                    for (int wx = minWx; wx <= maxWx; wx++) {
-                        int sIdx = sZOff + (wx - src.x + reach);
-                        if (scratchStamp[sIdx] != stamp) {
-                            continue;
-                        }
-                        int val = scratchLight[sIdx] & 0xFF;
-                        int gIdx = gZOff + (wx - ghostOriginX + ghostRadius);
-                        int existing = ghostStamp[gIdx] == currentGhostStamp ? (ghostLight[gIdx] & 0xFF) : 0;
-                        if (val > existing) {
-                            ghostStamp[gIdx] = currentGhostStamp;
-                            ghostLight[gIdx] = (byte) val;
-                        }
+        for (int wy = cMinY; wy <= cMaxY; wy++) {
+            int pYOff = (wy - pMinY) * pSliceXZ;
+            int gYOff = (wy - ghostOriginY + ghostRadius) * ghostSideSq;
+            for (int wz = cMinZ; wz <= cMaxZ; wz++) {
+                int pZOff = pYOff + (wz - pMinZ) * pSideX;
+                int gZOff = gYOff + (wz - ghostOriginZ + ghostRadius) * ghostSide;
+                for (int wx = cMinX; wx <= cMaxX; wx++) {
+                    int pIdx = pZOff + (wx - pMinX);
+                    if (propStamp[pIdx] != stamp) {
+                        continue;
                     }
+                    int gIdx = gZOff + (wx - ghostOriginX + ghostRadius);
+                    ghostStamp[gIdx] = currentGhostStamp;
+                    ghostLight[gIdx] = propLight[pIdx];
                 }
             }
         }
     }
 
     /**
-     * Propagates the candidate lamp centered on itself with radius = (emission - 1) <= 14.
+     * Propagates the candidate lamp centered on itself with radius = max(1, emission - 1) <= 14.
      * Completely independent of display previewRadius.
      */
     public void propagateCandidate(WorldLightView world, int srcX, int srcY, int srcZ, int emission) {
@@ -234,10 +283,15 @@ public final class LightPropagationEngine {
             return;
         }
 
-        inQueue[seedIdx] = true;
-        queue[0] = seedIdx;
-        drainQueue(world, candidateLight, candidateStamp, currentCandidateStamp,
-                srcX, srcY, srcZ, reach, candSide, candSideSq, 0, 1, queue.length);
+        int stamp = nextPropStamp(); // shares expandedStamp & bucket pool safely
+        Arrays.fill(bucketHead, -1);
+        nodeCell[0] = seedIdx;
+        nodeNext[0] = -1;
+        bucketHead[em] = 0;
+
+        runDialBuckets(world, candidateLight, candidateStamp, expandedStamp, stamp,
+                srcX - reach, srcY - reach, srcZ - reach,
+                candSide, candSide, candSide, candSideSq, em, 1);
     }
 
     public int getGhostLight(int worldX, int worldY, int worldZ) {
@@ -258,77 +312,71 @@ public final class LightPropagationEngine {
         return candidateLight[idx] & 0xFF;
     }
 
-    private void writeGhostMax(int worldX, int worldY, int worldZ, int val) {
-        int idx = toIndexSafe(worldX, worldY, worldZ, ghostOriginX, ghostOriginY, ghostOriginZ,
-                ghostRadius, ghostSide, ghostSideSq);
-        if (idx < 0) {
-            return;
-        }
-        int existing = ghostStamp[idx] == currentGhostStamp ? (ghostLight[idx] & 0xFF) : 0;
-        if (val > existing) {
-            ghostStamp[idx] = currentGhostStamp;
-            ghostLight[idx] = (byte) val;
-        }
-    }
+    private void runDialBuckets(WorldLightView world, byte[] values, int[] valueStamps,
+                                int[] expStamps, int expStamp,
+                                int minX, int minY, int minZ,
+                                int sideX, int sideY, int sideZ, int sliceXZ,
+                                int maxLevel, int nodeCount) {
+        int valStamp = valueStamps == candidateStamp ? currentCandidateStamp : expStamp;
+        int cap = nodeCell.length;
 
-    private void drainQueue(WorldLightView world, byte[] values, int[] stamps, int stamp,
-                            int ox, int oy, int oz, int r, int s, int sSq,
-                            int head, int tail, int qCap) {
-        while (head != tail) {
-            int idx = queue[head++];
-            if (head == qCap) {
-                head = 0;
-            }
-            inQueue[idx] = false;
+        for (int level = maxLevel; level >= 2; level--) {
+            while (bucketHead[level] != -1) {
+                int node = bucketHead[level];
+                bucketHead[level] = nodeNext[node];
+                int idx = nodeCell[node];
 
-            int curLight = values[idx] & 0xFF;
-            if (curLight <= 1) {
-                continue;
-            }
-
-            int lx = idx % s;
-            int tmp = idx / s;
-            int lz = tmp % s;
-            int ly = tmp / s;
-
-            int wx = ox - r + lx;
-            int wy = oy - r + ly;
-            int wz = oz - r + lz;
-
-            for (int d = 0; d < 6; d++) {
-                int nlx = lx + DIR_X[d];
-                int nly = ly + DIR_Y[d];
-                int nlz = lz + DIR_Z[d];
-                if (nlx < 0 || nlx >= s || nly < 0 || nly >= s || nlz < 0 || nlz >= s) {
+                if (expStamps[idx] == expStamp) {
                     continue;
                 }
-
-                int nwx = wx + DIR_X[d];
-                int nwy = wy + DIR_Y[d];
-                int nwz = wz + DIR_Z[d];
-                if (!world.isInBuildHeight(nwy)) {
+                int curLight = values[idx] & 0xFF;
+                if (curLight != level) {
                     continue;
                 }
+                expStamps[idx] = expStamp;
 
-                int attenuation = world.getAttenuationIfPassable(wx, wy, wz, d, nwx, nwy, nwz);
-                if (attenuation < 0) {
-                    continue;
-                }
-                int nextLight = curLight - attenuation;
-                if (nextLight <= 0) {
-                    continue;
-                }
+                int ly = idx / sliceXZ;
+                int rem = idx - ly * sliceXZ;
+                int lz = rem / sideX;
+                int lx = rem - lz * sideX;
 
-                int nIdx = nly * sSq + nlz * s + nlx;
-                int existing = stamps[nIdx] == stamp ? (values[nIdx] & 0xFF) : 0;
-                if (nextLight > existing) {
-                    stamps[nIdx] = stamp;
-                    values[nIdx] = (byte) nextLight;
-                    if (!inQueue[nIdx]) {
-                        inQueue[nIdx] = true;
-                        queue[tail++] = nIdx;
-                        if (tail == qCap) {
-                            tail = 0;
+                int wx = minX + lx;
+                int wy = minY + ly;
+                int wz = minZ + lz;
+
+                for (int d = 0; d < 6; d++) {
+                    int nlx = lx + DIR_X[d];
+                    int nly = ly + DIR_Y[d];
+                    int nlz = lz + DIR_Z[d];
+                    if (nlx < 0 || nlx >= sideX || nly < 0 || nly >= sideY || nlz < 0 || nlz >= sideZ) {
+                        continue;
+                    }
+
+                    int nwx = wx + DIR_X[d];
+                    int nwy = wy + DIR_Y[d];
+                    int nwz = wz + DIR_Z[d];
+                    if (!world.isInBuildHeight(nwy)) {
+                        continue;
+                    }
+
+                    int attenuation = world.getAttenuationIfPassable(wx, wy, wz, d, nwx, nwy, nwz);
+                    if (attenuation < 0) {
+                        continue;
+                    }
+                    int nextLight = curLight - attenuation;
+                    if (nextLight <= 0) {
+                        continue;
+                    }
+
+                    int nIdx = nly * sliceXZ + nlz * sideX + nlx;
+                    int existing = valueStamps[nIdx] == valStamp ? (values[nIdx] & 0xFF) : 0;
+                    if (nextLight > existing) {
+                        valueStamps[nIdx] = valStamp;
+                        values[nIdx] = (byte) nextLight;
+                        if (nextLight > 1 && nodeCount < cap) {
+                            nodeCell[nodeCount] = nIdx;
+                            nodeNext[nodeCount] = bucketHead[nextLight];
+                            bucketHead[nextLight] = nodeCount++;
                         }
                     }
                 }
