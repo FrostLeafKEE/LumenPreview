@@ -7,14 +7,13 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
-import net.minecraft.world.item.BucketItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 
@@ -77,16 +76,9 @@ public final class LightSourceDetector {
         if (item instanceof BlockItem blockItem) {
             Block block = blockItem.getBlock();
             BlockState state = resolveState(blockItem, block, level, player, hand, stack, blockHit);
-            int emission = state.getLightEmission(level, samplePos);
+            int emission = state.getLightEmission();
             if (emission <= 0) {
-                emission = state.getLightEmission();
-            }
-            if (emission <= 0) {
-                BlockState def = block.defaultBlockState();
-                emission = def.getLightEmission(level, samplePos);
-                if (emission <= 0) {
-                    emission = def.getLightEmission();
-                }
+                emission = block.defaultBlockState().getLightEmission();
             }
             if (emission <= 0) {
                 return null;
@@ -97,7 +89,7 @@ public final class LightSourceDetector {
             return new LightSourceInfo(previewPos, emission, rgb, stack);
         }
 
-        if (item instanceof BucketItem bucket && bucket.getFluid() == Fluids.LAVA) {
+        if (stack.is(Items.LAVA_BUCKET)) {
             BlockState lavaState = Blocks.LAVA.defaultBlockState();
             int rgb = LightPalette.resolveColor(level, samplePos, lavaState, stack,
                     LumenConfig.get().dynamicColorTemperature);

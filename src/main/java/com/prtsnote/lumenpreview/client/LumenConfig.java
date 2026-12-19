@@ -3,7 +3,7 @@ package com.prtsnote.lumenpreview.client;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.prtsnote.lumenpreview.LumenPreviewMod;
-import net.minecraftforge.fml.loading.FMLPaths;
+import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -15,7 +15,7 @@ import java.util.Map;
 
 public final class LumenConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final Path CONFIG_PATH = FMLPaths.CONFIGDIR.get().resolve("lumenpreview.json");
+    private static final Path CONFIG_PATH = FabricLoader.getInstance().getConfigDir().resolve("lumenpreview.json");
 
     private static Data data = new Data();
     private static int version = 1;

@@ -373,6 +373,6 @@ public final class HeatmapRenderer {
     private static void emitVertex(VertexConsumer vc, Matrix4f pose,
                                    float x, float y, float z,
                                    float r, float g, float b, float a) {
-        vc.vertex(pose, x, y, z).color(r, g, b, a).endVertex();
+        vc.addVertex(pose, x, y, z).setColor(r, g, b, a);
     }
 }

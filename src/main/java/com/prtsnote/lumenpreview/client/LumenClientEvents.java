@@ -2,24 +2,18 @@ package com.prtsnote.lumenpreview.client;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.prtsnote.lumenpreview.LumenPreviewMod;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.minecraftforge.client.ConfigScreenHandler;
-import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
-import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
-import net.minecraftforge.client.event.RenderGuiOverlayEvent;
-import net.minecraftforge.client.event.RenderLevelStageEvent;
-import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
-import net.minecraftforge.client.settings.KeyConflictContext;
-import net.minecraftforge.client.settings.KeyModifier;
-import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.event.TickEvent;
-import net.minecraftforge.event.entity.player.PlayerInteractEvent;
-import net.minecraftforge.event.level.LevelEvent;
-import net.minecraftforge.eventbus.api.IEventBus;
-import net.minecraftforge.fml.ModLoadingContext;
-import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+import net.minecraft.world.InteractionResult;
 import org.lwjgl.glfw.GLFW;
 
 public final class LumenClientEvents {
@@ -27,7 +21,6 @@ public final class LumenClientEvents {
 
     public static final KeyMapping KEY_TOGGLE_MODE = new KeyMapping(
             "key." + LumenPreviewMod.MOD_ID + ".toggle_mode",
-            KeyConflictContext.IN_GAME,
             InputConstants.Type.KEYSYM,
             GLFW.GLFW_KEY_F8,
             KEY_CATEGORY
@@ -35,7 +28,6 @@ public final class LumenClientEvents {
 
     public static final KeyMapping KEY_PIN_GHOST = new KeyMapping(
             "key." + LumenPreviewMod.MOD_ID + ".pin_ghost",
-            KeyConflictContext.IN_GAME,
             InputConstants.Type.KEYSYM,
             GLFW.GLFW_KEY_G,
             KEY_CATEGORY
@@ -43,10 +35,8 @@ public final class LumenClientEvents {
 
     public static final KeyMapping KEY_CLEAR_GHOSTS = new KeyMapping(
             "key." + LumenPreviewMod.MOD_ID + ".clear_ghosts",
-            KeyConflictContext.IN_GAME,
-            KeyModifier.ALT,
             InputConstants.Type.KEYSYM,
-            GLFW.GLFW_KEY_G,
+            GLFW.GLFW_KEY_UNKNOWN,
             KEY_CATEGORY
     );
 
@@ -56,45 +46,56 @@ public final class LumenClientEvents {
     }
 
     public static void init() {
-        ModLoadingContext.get().registerExtensionPoint(
-                ConfigScreenHandler.ConfigScreenFactory.class,
-                () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> new LumenConfigScreen(parent))
-        );
+        KeyBindingHelper.registerKeyBinding(KEY_TOGGLE_MODE);
+        KeyBindingHelper.registerKeyBinding(KEY_PIN_GHOST);
+        KeyBindingHelper.registerKeyBinding(KEY_CLEAR_GHOSTS);
 
-        IEventBus modBus = FMLJavaModLoadingContext.get().getModEventBus();
-        modBus.addListener(LumenClientEvents::onRegisterKeyMappings);
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            handleKeybinds(client);
+            CALCULATOR.onClientTick(client);
+        });
 
-        IEventBus forgeBus = MinecraftForge.EVENT_BUS;
-        forgeBus.addListener(LumenClientEvents::onClientTick);
-        forgeBus.addListener(LumenClientEvents::onRenderLevelStage);
-        forgeBus.addListener(LumenClientEvents::onRenderGuiOverlay);
-        forgeBus.addListener(LumenClientEvents::onClientLogout);
-        forgeBus.addListener(LumenClientEvents::onLevelUnload);
-        forgeBus.addListener(LumenClientEvents::onRightClickBlock);
-        forgeBus.addListener(LumenClientEvents::onLeftClickBlock);
+        WorldRenderEvents.AFTER_TRANSLUCENT.register(context ->
+                HeatmapRenderer.render(
+                        context.matrixStack(),
+                        context.camera(),
+                        CALCULATOR,
+                        context.tickCounter().getGameTimeDeltaPartialTick(false)
+                ));
+
+        HudRenderCallback.EVENT.register((graphics, deltaTracker) -> {
+            Minecraft mc = Minecraft.getInstance();
+            CoverageHudOverlay.render(
+                    graphics,
+                    mc.getWindow().getGuiScaledWidth(),
+                    mc.getWindow().getGuiScaledHeight(),
+                    CALCULATOR
+            );
+        });
+
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> CALCULATOR.resetWorld());
+
+        UseBlockCallback.EVENT.register((player, world, hand, hitResult) -> {
+            if (world.isClientSide) {
+                CALCULATOR.markDirty();
+            }
+            return InteractionResult.PASS;
+        });
+
+        AttackBlockCallback.EVENT.register((player, world, hand, pos, direction) -> {
+            if (world.isClientSide) {
+                CALCULATOR.markDirty();
+            }
+            return InteractionResult.PASS;
+        });
 
         if (AutoTestRunner.isEnabled()) {
-            AutoTestRunner.register(forgeBus);
+            AutoTestRunner.register();
         }
     }
 
     public static LightPreviewCalculator getCalculator() {
         return CALCULATOR;
-    }
-
-    private static void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
-        event.register(KEY_TOGGLE_MODE);
-        event.register(KEY_PIN_GHOST);
-        event.register(KEY_CLEAR_GHOSTS);
-    }
-
-    private static void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END) {
-            return;
-        }
-        Minecraft mc = Minecraft.getInstance();
-        handleKeybinds(mc);
-        CALCULATOR.onClientTick(mc);
     }
 
     private static void handleKeybinds(Minecraft mc) {
@@ -115,6 +116,12 @@ public final class LumenClientEvents {
         }
 
         while (KEY_PIN_GHOST.consumeClick()) {
+            if (Screen.hasAltDown()) {
+                int removed = CALCULATOR.getGhostLamps().clear();
+                CALCULATOR.markDirty();
+                mc.player.displayClientMessage(Component.translatable("message.lumenpreview.ghost.cleared", removed), true);
+                continue;
+            }
             LightSourceInfo info = LightSourceDetector.detect(mc);
             if (info == null || info.previewPos() == null) {
                 mc.player.displayClientMessage(Component.translatable("message.lumenpreview.ghost.need_target"), true);
@@ -124,47 +131,6 @@ public final class LumenClientEvents {
             CALCULATOR.markDirty();
             String key = pinned ? "message.lumenpreview.ghost.pinned" : "message.lumenpreview.ghost.unpinned";
             mc.player.displayClientMessage(Component.translatable(key, CALCULATOR.getGhostLamps().count()), true);
-        }
-    }
-
-    private static void onRenderLevelStage(RenderLevelStageEvent event) {
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
-            return;
-        }
-        HeatmapRenderer.render(event.getPoseStack(), event.getCamera(), CALCULATOR, event.getPartialTick());
-    }
-
-    private static void onRenderGuiOverlay(RenderGuiOverlayEvent.Post event) {
-        if (!event.getOverlay().id().equals(VanillaGuiOverlay.CROSSHAIR.id())) {
-            return;
-        }
-        CoverageHudOverlay.render(
-                event.getGuiGraphics(),
-                event.getWindow().getGuiScaledWidth(),
-                event.getWindow().getGuiScaledHeight(),
-                CALCULATOR
-        );
-    }
-
-    private static void onClientLogout(ClientPlayerNetworkEvent.LoggingOut event) {
-        CALCULATOR.resetWorld();
-    }
-
-    private static void onLevelUnload(LevelEvent.Unload event) {
-        if (event.getLevel().isClientSide()) {
-            CALCULATOR.resetWorld();
-        }
-    }
-
-    private static void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
-        if (event.getLevel().isClientSide()) {
-            CALCULATOR.markDirty();
-        }
-    }
-
-    private static void onLeftClickBlock(PlayerInteractEvent.LeftClickBlock event) {
-        if (event.getLevel().isClientSide()) {
-            CALCULATOR.markDirty();
         }
     }
 }
