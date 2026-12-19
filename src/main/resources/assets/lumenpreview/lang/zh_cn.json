@@ -3,6 +3,7 @@
   "key.lumenpreview.toggle_mode": "切换预览模式",
   "key.lumenpreview.pin_ghost": "钉住 / 取消幽灵灯",
   "key.lumenpreview.clear_ghosts": "清空全部幽灵灯",
+  "key.lumenpreview.open_config": "打开配置界面",
   "message.lumenpreview.mode.auto": "LumenPreview：自动（手持光源触发）",
   "message.lumenpreview.mode.always_on": "LumenPreview：常开",
   "message.lumenpreview.mode.off": "LumenPreview：关闭",

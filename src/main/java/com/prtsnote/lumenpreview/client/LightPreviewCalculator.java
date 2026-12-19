@@ -10,15 +10,18 @@ import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.NaturalSpawner;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
- * Coordinates light source detection, ghost lamps, BFS propagation caching,
- * and smooth surface cache rebuilding.
+ * Coordinates light source detection, ghost lamps, decoupled BFS propagation caching,
+ * static mob-volume collision checks, and smooth surface cache rebuilding.
  */
 public final class LightPreviewCalculator {
     private static final Direction[] DIRECTIONS = Direction.values();
+    /** Overworld clear-sky daylight reliably suppresses regular monsters when sky light >= 8 (uniform 0..7 check). */
+    private static final int CLEAR_SKY_SUPPRESSION_LEVEL = 8;
 
     private final LightPropagationEngine engine = new LightPropagationEngine();
     private final SurfaceCache surfaceCache = new SurfaceCache();
@@ -27,6 +30,7 @@ public final class LightPreviewCalculator {
 
     private final BlockPos.MutableBlockPos cursorPos = new BlockPos.MutableBlockPos();
     private final BlockPos.MutableBlockPos abovePos = new BlockPos.MutableBlockPos();
+    private final BlockPos.MutableBlockPos collPos = new BlockPos.MutableBlockPos();
 
     // Cached invalidation key
     private LumenConfig.PreviewMode lastMode;
@@ -34,6 +38,7 @@ public final class LightPreviewCalculator {
     private BlockPos lastPreviewPos;
     private int lastEmission = -1;
     private int lastRgb = -1;
+    private boolean lastValidPlacement = false;
     private int lastRadius = -1;
     private int lastThreshold = -1;
     private int lastGhostVersion = -1;
@@ -42,6 +47,8 @@ public final class LightPreviewCalculator {
     private boolean dirty = true;
     private boolean ghostCacheDirty = true;
     private int ticksSinceRefresh = 0;
+    private int ghostTicksSinceRefresh = 0;
+    private long snapshotGeneration = 0;
 
     // Independent ghost cache anchor (avoids recomputing all ghost lamps when moving crosshair a few blocks)
     private int lastGhostCacheRadius = -1;
@@ -53,6 +60,9 @@ public final class LightPreviewCalculator {
     private boolean active = false;
     private LightSourceInfo activeSource;
     private BlockPos centerPos;
+    private int evaluatedSurfaceCount = 0;
+    private boolean incompleteScan = false;
+    private int realSafeCount = 0;
     private int rescuedByPreviewCount = 0;
     private int rescuedByGhostCount = 0;
     private int remainingUnsafeCaveCount = 0;
@@ -78,6 +88,22 @@ public final class LightPreviewCalculator {
         return centerPos;
     }
 
+    public long getSnapshotGeneration() {
+        return snapshotGeneration;
+    }
+
+    public int getEvaluatedSurfaceCount() {
+        return evaluatedSurfaceCount;
+    }
+
+    public boolean isIncompleteScan() {
+        return incompleteScan;
+    }
+
+    public int getRealSafeCount() {
+        return realSafeCount;
+    }
+
     public int getRescuedByPreviewCount() {
         return rescuedByPreviewCount;
     }
@@ -99,7 +125,7 @@ public final class LightPreviewCalculator {
     }
 
     public boolean isZeroGain() {
-        return activeSource != null && activeSource.previewPos() != null && rescuedByPreviewCount == 0;
+        return activeSource != null && activeSource.canPreviewGain() && rescuedByPreviewCount == 0;
     }
 
     public void markDirty() {
@@ -108,6 +134,7 @@ public final class LightPreviewCalculator {
     }
 
     public void resetWorld() {
+        worldView.level = null;
         surfaceCache.reset();
         ghostLamps.flushAndResetMemory();
         active = false;
@@ -116,17 +143,28 @@ public final class LightPreviewCalculator {
         lastCenterPos = null;
         lastPreviewPos = null;
         lastEmission = -1;
+        lastValidPlacement = false;
         lastDimensionId = null;
         hasGhostAnchor = false;
         lastGhostCacheDim = null;
+        evaluatedSurfaceCount = 0;
+        incompleteScan = false;
+        realSafeCount = 0;
+        rescuedByPreviewCount = 0;
+        rescuedByGhostCount = 0;
+        remainingUnsafeCaveCount = 0;
+        remainingUnsafeNightCount = 0;
         dirty = true;
         ghostCacheDirty = true;
+        ticksSinceRefresh = 0;
+        ghostTicksSinceRefresh = 0;
     }
 
     public void onClientTick(Minecraft mc) {
         ClientLevel level = mc.level;
         LocalPlayer player = mc.player;
         if (level == null || player == null) {
+            worldView.level = null;
             active = false;
             activeSource = null;
             surfaceCache.reset();
@@ -136,10 +174,12 @@ public final class LightPreviewCalculator {
         ghostLamps.checkDimension(level);
         if (ghostLamps.prunePlacedLamps(level)) {
             dirty = true;
+            ghostCacheDirty = true;
         }
 
         LumenConfig.PreviewMode mode = LumenConfig.get().mode;
         if (mode == LumenConfig.PreviewMode.OFF) {
+            worldView.level = null;
             active = false;
             activeSource = null;
             lastMode = mode;
@@ -152,15 +192,17 @@ public final class LightPreviewCalculator {
                 || !ghostLamps.isEmpty();
 
         if (!shouldShow) {
+            worldView.level = null;
             active = false;
             activeSource = null;
             lastMode = mode;
             return;
         }
 
-        BlockPos previewPos = detected != null ? detected.previewPos() : null;
-        int emission = detected != null ? detected.emission() : 0;
-        int rgb = detected != null ? detected.rgb() : LightPalette.DEFAULT_WARM_GOLD;
+        BlockPos previewPos = (detected != null && detected.canPreviewGain()) ? detected.previewPos() : null;
+        int emission = (detected != null && detected.canPreviewGain()) ? detected.emission() : 0;
+        int rgb = detected != null ? detected.rgb() : LightPalette.SAFE_GREEN;
+        boolean validPlacement = detected != null && detected.validPlacement();
         BlockPos newCenter = previewPos != null ? previewPos : player.blockPosition();
 
         String dimId = level.dimension().location().toString();
@@ -169,16 +211,21 @@ public final class LightPreviewCalculator {
         int ghostVer = ghostLamps.getVersion();
         int cfgVer = LumenConfig.getVersion();
 
+        int refreshInterval = LumenConfig.getRefreshIntervalTicks();
         ticksSinceRefresh++;
-        boolean periodicRefresh = ticksSinceRefresh >= LumenConfig.getRefreshIntervalTicks();
+        ghostTicksSinceRefresh++;
+        boolean periodicRefresh = ticksSinceRefresh >= refreshInterval;
+        boolean ghostPeriodicRefresh = ghostTicksSinceRefresh >= refreshInterval;
 
         boolean needsRecompute = dirty
                 || periodicRefresh
+                || ghostPeriodicRefresh
                 || mode != lastMode
                 || !samePos(newCenter, lastCenterPos)
                 || !samePos(previewPos, lastPreviewPos)
                 || emission != lastEmission
                 || rgb != lastRgb
+                || validPlacement != lastValidPlacement
                 || radius != lastRadius
                 || threshold != lastThreshold
                 || ghostVer != lastGhostVersion
@@ -190,74 +237,84 @@ public final class LightPreviewCalculator {
         this.centerPos = newCenter;
 
         if (needsRecompute) {
-            boolean terrainOrPeriodicDirty = dirty || periodicRefresh;
-            recompute(level, newCenter, detected, radius, threshold, dimId, ghostVer, terrainOrPeriodicDirty);
+            boolean terrainOrGhostTimerDirty = dirty || ghostPeriodicRefresh;
+            recompute(level, newCenter, detected, radius, threshold, dimId, ghostVer, terrainOrGhostTimerDirty);
             lastMode = mode;
             lastCenterPos = newCenter.immutable();
             lastPreviewPos = previewPos != null ? previewPos.immutable() : null;
             lastEmission = emission;
             lastRgb = rgb;
+            lastValidPlacement = validPlacement;
             lastRadius = radius;
             lastThreshold = threshold;
             lastGhostVersion = ghostVer;
             lastConfigVersion = cfgVer;
             lastDimensionId = dimId;
             dirty = false;
-            ghostCacheDirty = false;
             ticksSinceRefresh = 0;
+            snapshotGeneration++;
         }
     }
 
     private void recompute(ClientLevel level, BlockPos center, LightSourceInfo candidate,
-                           int radius, int threshold, String dimId, int ghostVer, boolean terrainDirty) {
+                           int radius, int threshold, String dimId, int ghostVer, boolean ghostTerrainDirty) {
         worldView.level = level;
-        int cx = center.getX();
-        int cy = center.getY();
-        int cz = center.getZ();
+        try {
+            int cx = center.getX();
+            int cy = center.getY();
+            int cz = center.getZ();
 
-        // Only recompute ghost lamps when the anchor drifts beyond margin, radius/version/dimension changes,
-        // or surrounding terrain was marked dirty. Moving the crosshair inside the margin reuses ghostLight.
-        int ghostTargetRadius = Math.min(LightPropagationEngine.MAX_RADIUS, radius + 4);
-        int margin = Math.max(0, ghostTargetRadius - radius);
-        boolean ghostOutOfBounds = !hasGhostAnchor
-                || Math.abs(cx - engine.getGhostOriginX()) > margin
-                || Math.abs(cy - engine.getGhostOriginY()) > margin
-                || Math.abs(cz - engine.getGhostOriginZ()) > margin;
+            // Ghost sample box keeps a 4-block margin around centerPos so small crosshair moves reuse ghostLight.
+            // Crucially, ghostTicksSinceRefresh runs independently so moving the crosshair cannot starve refreshes.
+            int ghostTargetRadius = radius + 4;
+            int margin = 4;
+            boolean ghostOutOfBounds = !hasGhostAnchor
+                    || Math.abs(cx - engine.getGhostOriginX()) > margin
+                    || Math.abs(cy - engine.getGhostOriginY()) > margin
+                    || Math.abs(cz - engine.getGhostOriginZ()) > margin;
 
-        boolean needGhostRecompute = ghostCacheDirty
-                || terrainDirty
-                || ghostOutOfBounds
-                || ghostTargetRadius != lastGhostCacheRadius
-                || ghostVer != lastGhostCacheVersion
-                || !dimId.equals(lastGhostCacheDim);
+            boolean needGhostRecompute = ghostCacheDirty
+                    || ghostTerrainDirty
+                    || ghostOutOfBounds
+                    || ghostTargetRadius != lastGhostCacheRadius
+                    || ghostVer != lastGhostCacheVersion
+                    || !dimId.equals(lastGhostCacheDim);
 
-        if (needGhostRecompute) {
-            if (ghostLamps.isEmpty()) {
-                engine.clearGhost();
-            } else {
-                engine.configureGhost(cx, cy, cz, ghostTargetRadius);
-                engine.propagateGhostSources(worldView, ghostLamps.getLightPoints());
+            if (needGhostRecompute) {
+                if (ghostLamps.isEmpty()) {
+                    engine.clearGhost();
+                } else {
+                    engine.configureGhost(cx, cy, cz, ghostTargetRadius);
+                    engine.propagateGhostSources(worldView, ghostLamps.getLightPoints());
+                }
+                hasGhostAnchor = true;
+                lastGhostCacheRadius = ghostTargetRadius;
+                lastGhostCacheVersion = ghostVer;
+                lastGhostCacheDim = dimId;
+                ghostCacheDirty = false;
+                ghostTicksSinceRefresh = 0;
             }
-            hasGhostAnchor = true;
-            lastGhostCacheRadius = ghostTargetRadius;
-            lastGhostCacheVersion = ghostVer;
-            lastGhostCacheDim = dimId;
-        }
 
-        if (candidate != null && candidate.previewPos() != null && candidate.emission() > 0) {
-            BlockPos pp = candidate.previewPos();
-            engine.configureCandidate(cx, cy, cz, radius);
-            engine.propagateCandidate(worldView, pp.getX(), pp.getY(), pp.getZ(), candidate.emission());
-        } else {
-            engine.clearCandidate();
-        }
+            if (candidate != null && candidate.canPreviewGain()) {
+                BlockPos pp = candidate.previewPos();
+                engine.propagateCandidate(worldView, pp.getX(), pp.getY(), pp.getZ(), candidate.emission());
+            } else {
+                engine.clearCandidate();
+            }
 
-        buildSurfaceCache(level, cx, cy, cz, radius, threshold, candidate);
+            buildSurfaceCache(level, cx, cy, cz, radius, threshold, candidate);
+        } finally {
+            // Never retain a stale ClientLevel reference after calculation completes.
+            worldView.level = null;
+        }
     }
 
     private void buildSurfaceCache(ClientLevel level, int cx, int cy, int cz, int radius, int threshold,
                                    LightSourceInfo candidate) {
         surfaceCache.reset();
+        evaluatedSurfaceCount = 0;
+        incompleteScan = false;
+        realSafeCount = 0;
         rescuedByPreviewCount = 0;
         rescuedByGhostCount = 0;
         remainingUnsafeCaveCount = 0;
@@ -265,9 +322,8 @@ public final class LightPreviewCalculator {
 
         LumenConfig.Data cfg = LumenConfig.get();
         float baseOpacity = LumenConfig.getOpacity();
-        boolean showUnsafe = cfg.showUnsafeArea;
         boolean distinguishDaySafe = cfg.distinguishDaySafe;
-        int candidateRgb = candidate != null ? candidate.rgb() : LightPalette.DEFAULT_WARM_GOLD;
+        int candidateRgb = candidate != null ? candidate.rgb() : LightPalette.SAFE_GREEN;
         int safeFloorRgb = LightPalette.toSafeFloorColor(candidateRgb);
         int radiusSq = radius * radius;
         float fadeStart = radius * 0.60f;
@@ -298,14 +354,13 @@ public final class LightPreviewCalculator {
                     lastChunkLoaded = level.hasChunkAt(cursorPos);
                 }
                 if (!lastChunkLoaded) {
+                    incompleteScan = true;
                     continue;
                 }
 
+                // Edge fade is STRICTLY visual — never skips cells from statistical counts.
                 float horizDist = (float) Math.sqrt(distSq);
                 float edgeFade = horizDist <= fadeStart ? 1f : smoothStep(1f - (horizDist - fadeStart) / fadeSpan);
-                if (edgeFade <= 0.02f) {
-                    continue;
-                }
 
                 for (int wy = minY; wy <= maxY; wy++) {
                     cursorPos.set(wx, wy, wz);
@@ -334,6 +389,13 @@ public final class LightPreviewCalculator {
                     }
                     float topY = (float) (wy + maxShapeY);
 
+                    // Check static block collision for standard zombie volume (ignores player entity standing nearby).
+                    if (!hasStaticMobHeadroom(level, wx, wz, topY)) {
+                        continue;
+                    }
+
+                    evaluatedSurfaceCount++;
+
                     int realBlockLight = level.getBrightness(LightLayer.BLOCK, abovePos);
                     int ghostLight = engine.getGhostLight(wx, wy + 1, wz);
                     int candLight = engine.getCandidateLight(wx, wy + 1, wz);
@@ -346,10 +408,9 @@ public final class LightPreviewCalculator {
                     float alpha;
 
                     if (realBlockLight > threshold) {
-                        // Already permanently safe from real blocks — skip rendering to keep the view crisp.
+                        realSafeCount++;
                         continue;
                     } else if (beforeLight > threshold) {
-                        // Rescued by a pinned ghost lamp — rich translucent cyan-aqua glow.
                         rescuedByGhostCount++;
                         cellState = SurfaceCache.STATE_RESCUED_BY_GHOST;
                         float ghostStrength = Math.max(0f, Math.min(1f, (ghostLight - threshold) / 14f));
@@ -357,7 +418,6 @@ public final class LightPreviewCalculator {
                         rgb = LightPalette.blend(LightPalette.GHOST_RESCUED, 0xA8F2FF, eased * 0.14f);
                         alpha = baseOpacity * (0.46f + 0.40f * eased) * edgeFade;
                     } else if (afterLight > threshold) {
-                        // Newly rescued by the active candidate lamp (default rich emerald green = safe!).
                         rescuedByPreviewCount++;
                         cellState = SurfaceCache.STATE_RESCUED_BY_PREVIEW;
                         int candEmission = Math.max(1, (candidate != null ? candidate.emission() : 14) - threshold);
@@ -376,37 +436,30 @@ public final class LightPreviewCalculator {
                         rgb = LightPalette.blend(safeFloorRgb, 0xB8FFD6, eased * 0.12f);
                         alpha = baseOpacity * (0.48f + 0.44f * eased) * edgeFade;
                     } else {
-                        // Still unsafe even after ghost + candidate lamps.
                         int skyLight = level.getBrightness(LightLayer.SKY, abovePos);
-                        boolean nightOnly = distinguishDaySafe && skyLight > threshold;
-                        if (nightOnly) {
+                        boolean clearSkySuppressed = distinguishDaySafe && skyLight >= CLEAR_SKY_SUPPRESSION_LEVEL;
+                        if (clearSkySuppressed) {
                             remainingUnsafeNightCount++;
-                        } else {
-                            remainingUnsafeCaveCount++;
-                        }
-                        if (!showUnsafe) {
-                            continue;
-                        }
-                        if (nightOnly) {
                             cellState = SurfaceCache.STATE_UNSAFE_NIGHT;
                             rgb = LightPalette.UNSAFE_NIGHT_ONLY;
-                            // Rich deep amber-yellow readable even on sunlit gravel/grass.
                             alpha = baseOpacity * 0.78f * edgeFade;
                         } else {
+                            remainingUnsafeCaveCount++;
                             cellState = SurfaceCache.STATE_UNSAFE_CAVE;
                             rgb = LightPalette.UNSAFE_CAVE;
-                            // Unmistakable deep crimson-red on dark cave stone.
                             alpha = baseOpacity * 0.88f * edgeFade;
                         }
                     }
 
-                    // Gentle vertical fade near the top/bottom of scan volume.
+                    // Gentle vertical fade near the top/bottom of scan volume (strictly visual).
                     float dyNorm = Math.abs(wy - cy) / (float) Math.max(1, verticalScan);
                     if (dyNorm > 0.7f) {
                         alpha *= smoothStep(1f - (dyNorm - 0.7f) / 0.3f);
                     }
 
-                    if (alpha > 0.015f) {
+                    // Always store unsafe cells in SurfaceCache so contour borders remain accurate
+                    // even when showUnsafeArea is disabled (HeatmapRenderer skips drawing them).
+                    if (alpha > 0.015f || cellState == SurfaceCache.STATE_UNSAFE_CAVE || cellState == SurfaceCache.STATE_UNSAFE_NIGHT) {
                         surfaceCache.addCell(wx, wy, wz, topY, cellState, rgb, alpha);
                     }
                 }
@@ -414,6 +467,40 @@ public final class LightPreviewCalculator {
         }
 
         surfaceCache.finalizeSmoothFields(cfg.contourOutline);
+    }
+
+    /**
+     * Checks strictly against static block collision shapes for a zombie's bounding box
+     * so 1-block-tall crawlspaces are excluded without letting the player's own hitbox interfere.
+     */
+    private boolean hasStaticMobHeadroom(ClientLevel level, int wx, int wz, double topY) {
+        AABB mobBox = EntityType.ZOMBIE.getDimensions().makeBoundingBox(wx + 0.5, topY + 1.0e-3, wz + 0.5);
+        int minBx = (int) Math.floor(mobBox.minX);
+        int maxBx = (int) Math.floor(mobBox.maxX);
+        int minBy = (int) Math.floor(mobBox.minY);
+        int maxBy = (int) Math.floor(mobBox.maxY);
+        int minBz = (int) Math.floor(mobBox.minZ);
+        int maxBz = (int) Math.floor(mobBox.maxZ);
+
+        for (int bx = minBx; bx <= maxBx; bx++) {
+            for (int by = minBy; by <= maxBy; by++) {
+                for (int bz = minBz; bz <= maxBz; bz++) {
+                    collPos.set(bx, by, bz);
+                    BlockState bs = level.getBlockState(collPos);
+                    if (bs.isAir()) {
+                        continue;
+                    }
+                    VoxelShape shape = bs.getCollisionShape(level, collPos);
+                    if (shape.isEmpty()) {
+                        continue;
+                    }
+                    if (Shapes.joinIsNotEmpty(shape.move(bx, by, bz), Shapes.create(mobBox), net.minecraft.world.phys.shapes.BooleanOp.AND)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private static boolean samePos(BlockPos a, BlockPos b) {

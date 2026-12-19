@@ -3,6 +3,7 @@
   "key.lumenpreview.toggle_mode": "Cycle Preview Mode",
   "key.lumenpreview.pin_ghost": "Pin / Unpin Ghost Lamp",
   "key.lumenpreview.clear_ghosts": "Clear All Ghost Lamps",
+  "key.lumenpreview.open_config": "Open Config Screen",
   "message.lumenpreview.mode.auto": "LumenPreview: Auto (Holding Light)",
   "message.lumenpreview.mode.always_on": "LumenPreview: Always On",
   "message.lumenpreview.mode.off": "LumenPreview: Off",

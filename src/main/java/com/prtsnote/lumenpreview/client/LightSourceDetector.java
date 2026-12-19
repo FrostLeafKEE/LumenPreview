@@ -17,7 +17,15 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.shapes.CollisionContext;
 
+/**
+ * Separates:
+ * 1. Whether the player holds a light-capable item (keeps AUTO danger scan active).
+ * 2. Whether the crosshair target allows placing it (support, replaceability, collisions).
+ * 3. Actual light emission of the resolved placement state (NO fallback to default state
+ *    when the valid placement state emits 0, e.g. a waterlogged/extinguished campfire).
+ */
 public final class LightSourceDetector {
     private LightSourceDetector() {
     }
@@ -76,51 +84,67 @@ public final class LightSourceDetector {
 
         if (item instanceof BlockItem blockItem) {
             Block block = blockItem.getBlock();
-            BlockState state = resolveState(blockItem, block, level, player, hand, stack, blockHit);
-            int emission = state.getLightEmission(level, samplePos);
-            if (emission <= 0) {
-                emission = state.getLightEmission();
-            }
-            if (emission <= 0) {
-                BlockState def = block.defaultBlockState();
-                emission = def.getLightEmission(level, samplePos);
-                if (emission <= 0) {
-                    emission = def.getLightEmission();
-                }
-            }
-            if (emission <= 0) {
+            BlockState defaultState = block.defaultBlockState();
+            int defaultEmission = Math.max(defaultState.getLightEmission(level, samplePos), defaultState.getLightEmission());
+            if (defaultEmission <= 0) {
                 return null;
             }
-            emission = Math.min(15, emission);
-            int rgb = LightPalette.resolveColor(level, samplePos, state, stack,
+
+            int defaultRgb = LightPalette.resolveColor(level, samplePos, defaultState, stack,
                     LumenConfig.get().dynamicColorTemperature);
-            return new LightSourceInfo(previewPos, emission, rgb, stack);
+
+            if (blockHit == null || previewPos == null) {
+                return new LightSourceInfo(null, 0, defaultRgb, stack, false, false);
+            }
+
+            BlockPlaceContext ctx = new BlockPlaceContext(player, hand, stack, blockHit);
+            if (!ctx.canPlace()) {
+                return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, false);
+            }
+
+            BlockState placement;
+            boolean unconfirmed = false;
+            try {
+                placement = block.getStateForPlacement(ctx);
+            } catch (Exception ignored) {
+                // Some modded blocks assume server-side state during getStateForPlacement.
+                placement = null;
+                unconfirmed = true;
+            }
+
+            if (placement == null) {
+                // Placement is invalid (e.g. torch under an unsupported ceiling) or unconfirmable.
+                return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, unconfirmed);
+            }
+
+            BlockState targetCurrent = level.getBlockState(previewPos);
+            boolean canReplaceTarget = targetCurrent.canBeReplaced(ctx);
+            boolean canSurvive = placement.canSurvive(level, previewPos);
+            boolean unobstructed = level.isUnobstructed(placement, previewPos, CollisionContext.of(player));
+            if (!canReplaceTarget || !canSurvive || !unobstructed) {
+                return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, false);
+            }
+
+            // Use the ACTUAL emission of the resolved placement state (do NOT fall back to default
+            // when a valid state emits 0, e.g. a campfire placed underwater).
+            int actualEmission = Math.min(15, Math.max(0, placement.getLightEmission(level, previewPos)));
+            int rgb = LightPalette.resolveColor(level, previewPos, placement, stack,
+                    LumenConfig.get().dynamicColorTemperature);
+            return new LightSourceInfo(previewPos, actualEmission, rgb, stack, true, false);
         }
 
         if (item instanceof BucketItem bucket && bucket.getFluid() == Fluids.LAVA) {
             BlockState lavaState = Blocks.LAVA.defaultBlockState();
             int rgb = LightPalette.resolveColor(level, samplePos, lavaState, stack,
                     LumenConfig.get().dynamicColorTemperature);
-            return new LightSourceInfo(previewPos, 15, rgb, stack);
+            if (previewPos == null) {
+                return new LightSourceInfo(null, 0, rgb, stack, false, false);
+            }
+            BlockState targetCurrent = level.getBlockState(previewPos);
+            boolean canPlaceLava = targetCurrent.isAir() || targetCurrent.canBeReplaced(Fluids.LAVA);
+            return new LightSourceInfo(previewPos, canPlaceLava ? 15 : 0, rgb, stack, canPlaceLava, false);
         }
 
         return null;
-    }
-
-    private static BlockState resolveState(BlockItem blockItem, Block block, ClientLevel level,
-                                           LocalPlayer player, InteractionHand hand, ItemStack stack,
-                                           BlockHitResult blockHit) {
-        if (blockHit != null) {
-            try {
-                BlockPlaceContext ctx = new BlockPlaceContext(player, hand, stack, blockHit);
-                BlockState placement = block.getStateForPlacement(ctx);
-                if (placement != null) {
-                    return placement;
-                }
-            } catch (Exception ignored) {
-                // Some modded blocks assume server-side state during getStateForPlacement.
-            }
-        }
-        return block.defaultBlockState();
     }
 }
