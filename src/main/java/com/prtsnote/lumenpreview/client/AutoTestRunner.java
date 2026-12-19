@@ -37,9 +37,13 @@ import java.util.stream.Stream;
  */
 public final class AutoTestRunner {
     private static final String WORLD_FOLDER = "LumenAutoTest";
+    private static final String SENTINEL_FILE = ".lumenpreview_autotest";
+    private static final BlockPos REFERENCE_TORCH_POS = new BlockPos(-12, -60, -2);
 
     private boolean startedWorld = false;
     private boolean builtArena = false;
+    private boolean torchSynced = false;
+    private long stageStartGeneration = -1;
     private int stage = 0;
     private int waitTicks = 0;
     private File outputDir;
@@ -82,6 +86,11 @@ public final class AutoTestRunner {
                 return;
             }
             buildTestArena(mc.getSingleplayerServer());
+            try {
+                Path worldRoot = mc.getSingleplayerServer().getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+                Files.writeString(worldRoot.resolve(SENTINEL_FILE), "lumenpreview-autotest");
+            } catch (Exception ignored) {
+            }
             builtArena = true;
             waitTicks = 0;
             stage = 1;
@@ -98,6 +107,24 @@ public final class AutoTestRunner {
             positionForStage(mc, 1);
             return;
         }
+
+            // Wait until the client sees the placed reference torch light synced from the integrated server
+            if (stage == 1 && !torchSynced) {
+                int syncedLight = mc.level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, REFERENCE_TORCH_POS);
+                if (syncedLight < 13 && waitTicks < 100) {
+                    waitTicks++;
+                    return;
+                }
+                torchSynced = true;
+                LumenClientEvents.getCalculator().markDirty();
+                stageStartGeneration = LumenClientEvents.getCalculator().getSnapshotGeneration();
+                waitTicks = 0;
+            }
+            // Also require at least one fresh calculator snapshot after staging
+            if (stage == 1 && LumenClientEvents.getCalculator().getSnapshotGeneration() <= stageStartGeneration && waitTicks < 40) {
+                waitTicks++;
+                return;
+            }
 
         waitTicks++;
         if (waitTicks == 24) {
@@ -181,8 +208,8 @@ public final class AutoTestRunner {
             level.getGameRules().getRule(GameRules.RULE_DAYLIGHT).set(false, server);
             level.setDayTime(6000);
 
-            // Outdoor zone around (0, -60, 0): place 1 real torch at (-12, -60, -2) to demonstrate already-safe grass.
-            level.setBlockAndUpdate(new BlockPos(-12, -60, -2), Blocks.TORCH.defaultBlockState());
+            // Outdoor zone around (0, -60, 0): place 1 real torch at REFERENCE_TORCH_POS to demonstrate already-safe grass.
+            level.setBlockAndUpdate(REFERENCE_TORCH_POS, Blocks.TORCH.defaultBlockState());
 
             // Enclosed dark cave room centered around (40, -60, 0): x=27..53, z=-11..11, floor y=-61, interior y=-60..-54
             BlockState stone = Blocks.STONE_BRICKS.defaultBlockState();
@@ -275,6 +302,11 @@ public final class AutoTestRunner {
 
     private static void deleteOldAutoTestWorld(Path path) {
         if (!Files.exists(path)) {
+            return;
+        }
+        // Safety guard: never recursively delete any folder that lacks our sentinel file.
+        if (!path.getFileName().toString().equals(WORLD_FOLDER) || !Files.exists(path.resolve(SENTINEL_FILE))) {
+            LumenPreviewMod.LOGGER.warn("Skipping deletion of {} because sentinel {} is missing.", path, SENTINEL_FILE);
             return;
         }
         try (Stream<Path> walk = Files.walk(path)) {
