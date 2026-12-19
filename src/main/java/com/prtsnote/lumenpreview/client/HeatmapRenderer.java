@@ -1,7 +1,6 @@
 package com.prtsnote.lumenpreview.client;
 
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
-import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.client.Camera;
@@ -52,7 +51,7 @@ public final class HeatmapRenderer {
     private HeatmapRenderer() {
     }
 
-    public static void render(PoseStack poseStack, Camera camera, LightPreviewCalculator calculator, float partialTick) {
+    public static void render(Matrix4f modelViewMatrix, Camera camera, LightPreviewCalculator calculator, float partialTick) {
         if (!calculator.isActive()) {
             return;
         }
@@ -69,9 +68,9 @@ public final class HeatmapRenderer {
         float unsafePulse = 0.86f + 0.14f * Mth.sin((float) (time * 2.1));
         float previewPulse = 0.85f + 0.15f * Mth.sin((float) (time * 3.0));
 
-        poseStack.pushPose();
-        poseStack.translate(-camPos.x, -camPos.y, -camPos.z);
-        Matrix4f pose = poseStack.last().pose();
+        Matrix4f pose = new Matrix4f(modelViewMatrix).translate(
+                (float) -camPos.x, (float) -camPos.y, (float) -camPos.z
+        );
 
         MultiBufferSource.BufferSource bufferSource = mc.renderBuffers().bufferSource();
         VertexConsumer vc = bufferSource.getBuffer(HEATMAP_TYPE);
@@ -87,7 +86,6 @@ public final class HeatmapRenderer {
         renderPreviewMarker(vc, pose, calculator, previewPulse, time);
 
         bufferSource.endBatch(HEATMAP_TYPE);
-        poseStack.popPose();
     }
 
     private static void renderSurfaceQuads(VertexConsumer vc, Matrix4f pose, SurfaceCache cache, float unsafePulse) {
@@ -373,6 +371,6 @@ public final class HeatmapRenderer {
     private static void emitVertex(VertexConsumer vc, Matrix4f pose,
                                    float x, float y, float z,
                                    float r, float g, float b, float a) {
-        vc.vertex(pose, x, y, z).color(r, g, b, a).endVertex();
+        vc.addVertex(pose, x, y, z).setColor(r, g, b, a);
     }
 }

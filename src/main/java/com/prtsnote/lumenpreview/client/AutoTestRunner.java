@@ -268,7 +268,8 @@ public final class AutoTestRunner {
                 registryAccess -> registryAccess.registryOrThrow(Registries.WORLD_PRESET)
                         .getHolderOrThrow(WorldPresets.FLAT)
                         .value()
-                        .createWorldDimensions()
+                        .createWorldDimensions(),
+                mc.screen
         );
     }
 

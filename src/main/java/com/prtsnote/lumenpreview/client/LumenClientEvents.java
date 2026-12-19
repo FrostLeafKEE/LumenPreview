@@ -4,13 +4,13 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.prtsnote.lumenpreview.LumenPreviewMod;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Gui;
+import net.minecraft.client.gui.LayeredDraw;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.client.ConfigScreenHandler;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
-import net.minecraftforge.client.event.RenderGuiOverlayEvent;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
-import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
 import net.minecraftforge.client.settings.KeyConflictContext;
 import net.minecraftforge.client.settings.KeyModifier;
 import net.minecraftforge.common.MinecraftForge;
@@ -18,9 +18,11 @@ import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.player.PlayerInteractEvent;
 import net.minecraftforge.event.level.LevelEvent;
 import net.minecraftforge.eventbus.api.IEventBus;
-import net.minecraftforge.fml.ModLoadingContext;
+import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 import org.lwjgl.glfw.GLFW;
+
+import java.lang.reflect.Field;
 
 public final class LumenClientEvents {
     private static final String KEY_CATEGORY = "key.categories." + LumenPreviewMod.MOD_ID;
@@ -55,19 +57,19 @@ public final class LumenClientEvents {
     private LumenClientEvents() {
     }
 
-    public static void init() {
-        ModLoadingContext.get().registerExtensionPoint(
+    public static void init(FMLJavaModLoadingContext context) {
+        context.registerExtensionPoint(
                 ConfigScreenHandler.ConfigScreenFactory.class,
                 () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> new LumenConfigScreen(parent))
         );
 
-        IEventBus modBus = FMLJavaModLoadingContext.get().getModEventBus();
+        IEventBus modBus = context.getModEventBus();
         modBus.addListener(LumenClientEvents::onRegisterKeyMappings);
+        modBus.addListener(LumenClientEvents::onClientSetup);
 
         IEventBus forgeBus = MinecraftForge.EVENT_BUS;
         forgeBus.addListener(LumenClientEvents::onClientTick);
         forgeBus.addListener(LumenClientEvents::onRenderLevelStage);
-        forgeBus.addListener(LumenClientEvents::onRenderGuiOverlay);
         forgeBus.addListener(LumenClientEvents::onClientLogout);
         forgeBus.addListener(LumenClientEvents::onLevelUnload);
         forgeBus.addListener(LumenClientEvents::onRightClickBlock);
@@ -86,6 +88,27 @@ public final class LumenClientEvents {
         event.register(KEY_TOGGLE_MODE);
         event.register(KEY_PIN_GHOST);
         event.register(KEY_CLEAR_GHOSTS);
+    }
+
+    private static void onClientSetup(FMLClientSetupEvent event) {
+        event.enqueueWork(LumenClientEvents::registerHudLayer);
+    }
+
+    private static void registerHudLayer() {
+        Minecraft mc = Minecraft.getInstance();
+        try {
+            Field layersField = Gui.class.getDeclaredField("layers");
+            layersField.setAccessible(true);
+            LayeredDraw layers = (LayeredDraw) layersField.get(mc.gui);
+            layers.add((graphics, deltaTracker) -> CoverageHudOverlay.render(
+                    graphics,
+                    mc.getWindow().getGuiScaledWidth(),
+                    mc.getWindow().getGuiScaledHeight(),
+                    CALCULATOR
+            ));
+        } catch (Exception e) {
+            LumenPreviewMod.LOGGER.warn("Could not attach HUD overlay layer on Forge 1.21.1; world heatmap remains active.", e);
+        }
     }
 
     private static void onClientTick(TickEvent.ClientTickEvent event) {
@@ -132,18 +155,6 @@ public final class LumenClientEvents {
             return;
         }
         HeatmapRenderer.render(event.getPoseStack(), event.getCamera(), CALCULATOR, event.getPartialTick());
-    }
-
-    private static void onRenderGuiOverlay(RenderGuiOverlayEvent.Post event) {
-        if (!event.getOverlay().id().equals(VanillaGuiOverlay.CROSSHAIR.id())) {
-            return;
-        }
-        CoverageHudOverlay.render(
-                event.getGuiGraphics(),
-                event.getWindow().getGuiScaledWidth(),
-                event.getWindow().getGuiScaledHeight(),
-                CALCULATOR
-        );
     }
 
     private static void onClientLogout(ClientPlayerNetworkEvent.LoggingOut event) {

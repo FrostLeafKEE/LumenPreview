@@ -1,6 +1,16 @@
-# LumenPreview (Forge 1.20.1)
+# LumenPreview (Multi-Version)
 
 纯客户端（Client-Only）实时光照预测与渐变热力膜模组，无需服务端安装，零网络包、零 Mixin。
+
+## 分支与版本说明
+`main` 默认分支指向最新维护版本（当前为 **Forge 1.21.1**）：
+
+| 分支 | 加载器 | Minecraft | Java | 构建产物 |
+| --- | --- | --- | --- | --- |
+| `main` / `forge-1.21.1` | Forge `52.1+` | `1.21.1` | `21` | `lumenpreview-1.0.0+forge-1.21.1.jar` |
+| `fabric-1.21.1` | Fabric | `1.21.1` | `21` | `lumenpreview-1.0.0+fabric-1.21.1.jar` |
+| `forge-1.20.1` | Forge `47.3+` | `1.20.1` | `17` | `lumenpreview-1.0.0.jar` |
+| `fabric-1.20.1` | Fabric | `1.20.1` | `17` | `lumenpreview-1.0.0+fabric-1.20.1.jar` |
 
 ## 核心功能
 - **手持光源自动触发**：主/副手持有任何发光方块（`BlockState.getLightEmission()`，自动兼容模组灯具）或**岩浆桶**时自动激活；准星先判定 `canBeReplaced()`（草、雪片、藤蔓、水等），放置状态优先通过 `getStateForPlacement` 获取。
@@ -45,7 +55,7 @@
   ```bash
   ./gradlew build
   ```
-  产物位于 `build/libs/lumenpreview-1.0.0.jar`（纯客户端，直接放入 Minecraft 1.20.1 Forge `mods/` 目录）。
+  产物位于 `build/libs/`（纯客户端，直接放入对应版本 `mods/` 目录；Fabric 需前置 Fabric API）。
 - **启动开发环境客户端**：`./gradlew runClient`
 - **游戏内配置入口**：**模组列表 → LumenPreview → 配置**（零外部依赖，滑块实时生效）。
 - **自动化视觉验收（仅开发期）**：`./gradlew runClient -Pautotest`，自动建平坦测试场并导出 5 张标准场景 PNG 到 `run/autotest/screenshots/`。
