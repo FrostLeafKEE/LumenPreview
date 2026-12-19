@@ -137,8 +137,18 @@ public final class LumenConfigScreen extends Screen {
                     markDirty();
                 }));
 
-        // Footer: Reset | Done
+        // Footer: Import Legacy (if pending) | Reset | Done
         int footerY = row6 + ROW_HEIGHT + 8;
+        GhostLampManager ghosts = LumenClientEvents.getCalculator().getGhostLamps();
+        if (ghosts.hasPendingLegacyImport()) {
+            addRenderableWidget(Button.builder(Component.translatable("config.lumenpreview.import_legacy"), btn -> {
+                if (ghosts.importPendingLegacy()) {
+                    markDirty();
+                    init();
+                }
+            }).bounds(leftX, row6 + ROW_HEIGHT + 4, COL_WIDTH * 2 + COL_GAP, 18).build());
+            footerY = row6 + ROW_HEIGHT + 26;
+        }
         addRenderableWidget(Button.builder(Component.translatable("config.lumenpreview.reset"), btn -> {
             LumenConfig.Data defaults = new LumenConfig.Data();
             cfg.mode = defaults.mode;
