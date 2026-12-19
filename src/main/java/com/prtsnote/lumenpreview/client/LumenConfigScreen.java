@@ -45,10 +45,15 @@ public final class LumenConfigScreen extends Screen {
                     markDirty();
                 }));
 
+        int initialThreshold = cfg.spawnLightThreshold;
+        java.util.List<Integer> thresholdChoices = new java.util.ArrayList<>(java.util.List.of(0, 7));
+        if (!thresholdChoices.contains(initialThreshold)) {
+            thresholdChoices.add(initialThreshold);
+        }
         addRenderableWidget(CycleButton.<Integer>builder(th ->
                         Component.literal(th == 0 ? "0 (1.18+)" : (th == 7 ? "7 (Legacy)" : String.valueOf(th))))
-                .withValues(0, 7)
-                .withInitialValue(cfg.spawnLightThreshold == 7 ? 7 : 0)
+                .withValues(thresholdChoices)
+                .withInitialValue(initialThreshold)
                 .create(rightX, topY, COL_WIDTH, 20, Component.translatable("config.lumenpreview.threshold"), (btn, val) -> {
                     cfg.spawnLightThreshold = val;
                     markDirty();
@@ -151,6 +156,8 @@ public final class LumenConfigScreen extends Screen {
             cfg.dynamicColorTemperature = defaults.dynamicColorTemperature;
             cfg.contourOutline = defaults.contourOutline;
             cfg.hideOnF1 = defaults.hideOnF1;
+            cfg.refreshIntervalTicks = defaults.refreshIntervalTicks;
+            cfg.dimensionThresholds = new java.util.LinkedHashMap<>(defaults.dimensionThresholds);
             markDirty();
             init();
         }).bounds(leftX, footerY, COL_WIDTH, 20).build());
@@ -171,8 +178,8 @@ public final class LumenConfigScreen extends Screen {
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         renderBackground(graphics);
-        graphics.drawCenteredString(this.font, this.title, this.width / 2, 12, 0xFFFFFF);
         super.render(graphics, mouseX, mouseY, partialTick);
+        graphics.drawCenteredString(this.font, this.title, this.width / 2, 12, 0xFFFFFF);
     }
 
     private static void markDirty() {

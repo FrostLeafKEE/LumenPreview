@@ -5,7 +5,8 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 
 /**
- * Minimal, low-noise coverage gain badge next to the crosshair (e.g. "+18").
+ * Minimal, low-noise coverage gain & status badge next to the crosshair.
+ * Distinguishes: real safe, planned safe, incomplete chunk scan ("?"), and no spawnable surfaces ("-").
  */
 public final class CoverageHudOverlay {
     private CoverageHudOverlay() {
@@ -26,12 +27,13 @@ public final class CoverageHudOverlay {
         int unsafeCave = calculator.getRemainingUnsafeCaveCount();
         int unsafeNight = calculator.getRemainingUnsafeNightCount();
         int unsafeTotal = unsafeCave + unsafeNight;
-        boolean hasCandidate = src != null && src.previewPos() != null;
+        boolean hasCandidate = src != null && src.canPreviewGain();
         boolean holdingLight = src != null;
         if (!holdingLight && !LumenConfig.get().showHudWithoutLight) {
             return;
         }
-        if (!hasCandidate && ghostCount == 0 && unsafeTotal == 0) {
+        if (!hasCandidate && ghostCount == 0 && unsafeTotal == 0
+                && !calculator.isIncompleteScan() && calculator.getEvaluatedSurfaceCount() == 0) {
             return;
         }
 
@@ -57,24 +59,40 @@ public final class CoverageHudOverlay {
             x += pillWidth + 3;
         }
 
-        if (LumenConfig.get().showUnsafeArea && (hasCandidate || unsafeTotal > 0)) {
+        if (LumenConfig.get().showUnsafeArea && (hasCandidate || unsafeTotal > 0 || calculator.isIncompleteScan())) {
             if (unsafeCave > 0) {
                 x = drawDiamondPill(graphics, font, x, y, LightPalette.UNSAFE_CAVE, String.valueOf(unsafeCave));
             }
             if (unsafeNight > 0) {
                 x = drawDiamondPill(graphics, font, x, y, LightPalette.UNSAFE_NIGHT_ONLY, String.valueOf(unsafeNight));
             }
-            if (unsafeTotal == 0) {
-                int pillWidth = 10;
+            if (calculator.isIncompleteScan()) {
+                String warn = "?";
+                int pillWidth = font.width(warn) + 6;
                 graphics.fill(x - 2, y - 1, x + pillWidth, y + 11, 0x8A14181C);
-                // Crisp tiny pixel checkmark in emerald green (no font glyph dependency)
-                graphics.fill(x + 1, y + 5, x + 2, y + 6, 0xFF5CE69C);
-                graphics.fill(x + 2, y + 6, x + 3, y + 7, 0xFF5CE69C);
-                graphics.fill(x + 3, y + 5, x + 4, y + 6, 0xFF5CE69C);
-                graphics.fill(x + 4, y + 4, x + 5, y + 5, 0xFF5CE69C);
-                graphics.fill(x + 5, y + 3, x + 6, y + 4, 0xFF5CE69C);
-                graphics.fill(x + 6, y + 2, x + 7, y + 3, 0xFF5CE69C);
+                graphics.drawString(font, warn, x + 2, y + 1, 0xFFF5C86A, false);
                 x += pillWidth + 3;
+            } else if (unsafeTotal == 0) {
+                if (calculator.getEvaluatedSurfaceCount() == 0) {
+                    String empty = "-";
+                    int pillWidth = font.width(empty) + 6;
+                    graphics.fill(x - 2, y - 1, x + pillWidth, y + 11, 0x8A14181C);
+                    graphics.drawString(font, empty, x + 2, y + 1, 0xFF9EABB5, false);
+                    x += pillWidth + 3;
+                } else {
+                    boolean plannedOnly = calculator.getRescuedByPreviewCount() > 0
+                            || calculator.getRescuedByGhostCount() > 0;
+                    int checkColor = plannedOnly ? 0xFF4FD8E8 : 0xFF5CE69C;
+                    int pillWidth = 10;
+                    graphics.fill(x - 2, y - 1, x + pillWidth, y + 11, 0x8A14181C);
+                    graphics.fill(x + 1, y + 5, x + 2, y + 6, checkColor);
+                    graphics.fill(x + 2, y + 6, x + 3, y + 7, checkColor);
+                    graphics.fill(x + 3, y + 5, x + 4, y + 6, checkColor);
+                    graphics.fill(x + 4, y + 4, x + 5, y + 5, checkColor);
+                    graphics.fill(x + 5, y + 3, x + 6, y + 4, checkColor);
+                    graphics.fill(x + 6, y + 2, x + 7, y + 3, checkColor);
+                    x += pillWidth + 3;
+                }
             }
         }
 
