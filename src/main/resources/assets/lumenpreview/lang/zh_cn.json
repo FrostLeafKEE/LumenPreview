@@ -11,6 +11,8 @@
   "message.lumenpreview.ghost.unpinned": "已移除幽灵灯（当前 %s 盏）",
   "message.lumenpreview.ghost.cleared": "已清空 %s 盏幽灵灯",
   "message.lumenpreview.ghost.need_target": "请先手持光源并瞄准一个可放置方块",
+  "message.lumenpreview.ghost.load_failed": "LumenPreview：读取幽灵灯存档失败（原文件已保留未覆盖，当前修改不会写入磁盘）",
+  "message.lumenpreview.ghost.legacy_ambiguous": "LumenPreview：检测到重名风险的旧版幽灵灯文件，如需导入请在配置界面手动确认",
   "hud.lumenpreview.ghosts": "%s",
   "config.lumenpreview.title": "LumenPreview 光照预览配置",
   "config.lumenpreview.mode": "模式",
@@ -30,5 +32,6 @@
   "config.lumenpreview.contours": "等高线边界",
   "config.lumenpreview.hud": "准星角标",
   "config.lumenpreview.persist_ghosts": "保存幽灵灯",
+  "config.lumenpreview.import_legacy": "导入旧版幽灵灯（保留原文件）",
   "config.lumenpreview.reset": "恢复默认"
 }

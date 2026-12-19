@@ -5,11 +5,13 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.BucketItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.StandingAndWallBlockItem;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -19,14 +21,20 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.shapes.CollisionContext;
 
+import java.util.IdentityHashMap;
+import java.util.Map;
+
 /**
  * Separates:
- * 1. Whether the player holds a light-capable item (keeps AUTO danger scan active).
- * 2. Whether the crosshair target allows placing it (support, replaceability, collisions).
- * 3. Actual light emission of the resolved placement state (NO fallback to default state
- *    when the valid placement state emits 0, e.g. a waterlogged/extinguished campfire).
+ * 1. Resolving the ACTUAL placement BlockState (including StandingAndWallBlockItem wall variants
+ *    like wall torches, and context-sensitive blocks like powered redstone lamps).
+ * 2. Checking placement validity (canPlace, replaceability, survival support, static/player collision).
+ * 3. Reading actual emission of the resolved placement state without falling back to default
+ *    when the valid placement state emits 0 (e.g. a campfire placed underwater).
  */
 public final class LightSourceDetector {
+    private static Map<StandingAndWallBlockItem, Block> wallBlockCache;
+
     private LightSourceDetector() {
     }
 
@@ -86,51 +94,38 @@ public final class LightSourceDetector {
             Block block = blockItem.getBlock();
             BlockState defaultState = block.defaultBlockState();
             int defaultEmission = Math.max(defaultState.getLightEmission(level, samplePos), defaultState.getLightEmission());
-            if (defaultEmission <= 0) {
-                return null;
-            }
-
             int defaultRgb = LightPalette.resolveColor(level, samplePos, defaultState, stack,
                     LumenConfig.get().dynamicColorTemperature);
 
-            if (blockHit == null || previewPos == null) {
-                return new LightSourceInfo(null, 0, defaultRgb, stack, false, false);
+            if (blockHit != null && previewPos != null) {
+                BlockPlaceContext ctx = new BlockPlaceContext(player, hand, stack, blockHit);
+                BlockState targetCurrent = level.getBlockState(previewPos);
+                if (ctx.canPlace() && targetCurrent.canBeReplaced(ctx)) {
+                    PlacementResolution res = resolvePlacement(blockItem, block, level, player, previewPos, ctx);
+                    if (res.state != null) {
+                        int actualEmission = Math.min(15, Math.max(0, res.state.getLightEmission(level, previewPos)));
+                        if (actualEmission > 0) {
+                            int rgb = LightPalette.resolveColor(level, previewPos, res.state, stack,
+                                    LumenConfig.get().dynamicColorTemperature);
+                            return new LightSourceInfo(previewPos, actualEmission, rgb, stack, true, false);
+                        }
+                        // Valid placement that emits 0 light (e.g. underwater campfire or unpowered redstone lamp).
+                        if (defaultEmission > 0) {
+                            return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, false);
+                        }
+                        return null;
+                    }
+                    if (defaultEmission > 0) {
+                        return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, res.unconfirmed);
+                    }
+                    return null;
+                }
             }
 
-            BlockPlaceContext ctx = new BlockPlaceContext(player, hand, stack, blockHit);
-            if (!ctx.canPlace()) {
+            if (defaultEmission > 0) {
                 return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, false);
             }
-
-            BlockState placement;
-            boolean unconfirmed = false;
-            try {
-                placement = block.getStateForPlacement(ctx);
-            } catch (Exception ignored) {
-                // Some modded blocks assume server-side state during getStateForPlacement.
-                placement = null;
-                unconfirmed = true;
-            }
-
-            if (placement == null) {
-                // Placement is invalid (e.g. torch under an unsupported ceiling) or unconfirmable.
-                return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, unconfirmed);
-            }
-
-            BlockState targetCurrent = level.getBlockState(previewPos);
-            boolean canReplaceTarget = targetCurrent.canBeReplaced(ctx);
-            boolean canSurvive = placement.canSurvive(level, previewPos);
-            boolean unobstructed = level.isUnobstructed(placement, previewPos, CollisionContext.of(player));
-            if (!canReplaceTarget || !canSurvive || !unobstructed) {
-                return new LightSourceInfo(previewPos, 0, defaultRgb, stack, false, false);
-            }
-
-            // Use the ACTUAL emission of the resolved placement state (do NOT fall back to default
-            // when a valid state emits 0, e.g. a campfire placed underwater).
-            int actualEmission = Math.min(15, Math.max(0, placement.getLightEmission(level, previewPos)));
-            int rgb = LightPalette.resolveColor(level, previewPos, placement, stack,
-                    LumenConfig.get().dynamicColorTemperature);
-            return new LightSourceInfo(previewPos, actualEmission, rgb, stack, true, false);
+            return null;
         }
 
         if (item instanceof BucketItem bucket && bucket.getFluid() == Fluids.LAVA) {
@@ -146,5 +141,66 @@ public final class LightSourceDetector {
         }
 
         return null;
+    }
+
+    private record PlacementResolution(BlockState state, boolean unconfirmed) {
+    }
+
+    private static PlacementResolution resolvePlacement(BlockItem blockItem, Block block, ClientLevel level,
+                                                      LocalPlayer player, BlockPos previewPos,
+                                                      BlockPlaceContext ctx) {
+        CollisionContext collisionCtx = CollisionContext.of(player);
+
+        if (blockItem instanceof StandingAndWallBlockItem standingAndWall) {
+            Block wallBlock = findWallBlock(standingAndWall);
+            for (Direction dir : ctx.getNearestLookingDirections()) {
+                if (dir == Direction.UP) {
+                    continue;
+                }
+                Block candidateBlock = (dir == Direction.DOWN) ? block : wallBlock;
+                if (candidateBlock == null) {
+                    continue;
+                }
+                BlockState candidateState;
+                try {
+                    candidateState = candidateBlock.getStateForPlacement(ctx);
+                } catch (Exception ignored) {
+                    return new PlacementResolution(null, true);
+                }
+                if (candidateState != null
+                        && candidateState.canSurvive(level, previewPos)
+                        && level.isUnobstructed(candidateState, previewPos, collisionCtx)) {
+                    return new PlacementResolution(candidateState, false);
+                }
+            }
+            return new PlacementResolution(null, false);
+        }
+
+        BlockState placement;
+        try {
+            placement = block.getStateForPlacement(ctx);
+        } catch (Exception ignored) {
+            return new PlacementResolution(null, true);
+        }
+        if (placement == null) {
+            return new PlacementResolution(null, false);
+        }
+        if (!placement.canSurvive(level, previewPos) || !level.isUnobstructed(placement, previewPos, collisionCtx)) {
+            return new PlacementResolution(null, false);
+        }
+        return new PlacementResolution(placement, false);
+    }
+
+    private static Block findWallBlock(StandingAndWallBlockItem item) {
+        if (wallBlockCache == null) {
+            Map<StandingAndWallBlockItem, Block> map = new IdentityHashMap<>();
+            for (Block b : BuiltInRegistries.BLOCK) {
+                if (b.asItem() instanceof StandingAndWallBlockItem saw && b != saw.getBlock()) {
+                    map.putIfAbsent(saw, b);
+                }
+            }
+            wallBlockCache = map;
+        }
+        return wallBlockCache.get(item);
     }
 }

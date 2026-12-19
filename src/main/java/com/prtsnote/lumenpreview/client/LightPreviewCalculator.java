@@ -40,6 +40,7 @@ public final class LightPreviewCalculator {
     private int lastRgb = -1;
     private boolean lastValidPlacement = false;
     private int lastRadius = -1;
+    private int lastVerticalScan = -1;
     private int lastThreshold = -1;
     private int lastGhostVersion = -1;
     private int lastConfigVersion = -1;
@@ -171,7 +172,10 @@ public final class LightPreviewCalculator {
             return;
         }
 
-        ghostLamps.checkDimension(level);
+        String noticeKey = ghostLamps.checkDimensionAndPersistence(level);
+        if (noticeKey != null) {
+            player.displayClientMessage(net.minecraft.network.chat.Component.translatable(noticeKey), false);
+        }
         if (ghostLamps.prunePlacedLamps(level)) {
             dirty = true;
             ghostCacheDirty = true;
@@ -207,6 +211,7 @@ public final class LightPreviewCalculator {
 
         String dimId = level.dimension().location().toString();
         int radius = LumenConfig.getPreviewRadius();
+        int verticalScan = LumenConfig.getVerticalScanRange();
         int threshold = LumenConfig.getSpawnThresholdForDimension(dimId);
         int ghostVer = ghostLamps.getVersion();
         int cfgVer = LumenConfig.getVersion();
@@ -227,6 +232,7 @@ public final class LightPreviewCalculator {
                 || rgb != lastRgb
                 || validPlacement != lastValidPlacement
                 || radius != lastRadius
+                || verticalScan != lastVerticalScan
                 || threshold != lastThreshold
                 || ghostVer != lastGhostVersion
                 || cfgVer != lastConfigVersion
@@ -238,7 +244,7 @@ public final class LightPreviewCalculator {
 
         if (needsRecompute) {
             boolean terrainOrGhostTimerDirty = dirty || ghostPeriodicRefresh;
-            recompute(level, newCenter, detected, radius, threshold, dimId, ghostVer, terrainOrGhostTimerDirty);
+            recompute(level, newCenter, detected, radius, verticalScan, threshold, dimId, ghostVer, terrainOrGhostTimerDirty);
             lastMode = mode;
             lastCenterPos = newCenter.immutable();
             lastPreviewPos = previewPos != null ? previewPos.immutable() : null;
@@ -246,6 +252,7 @@ public final class LightPreviewCalculator {
             lastRgb = rgb;
             lastValidPlacement = validPlacement;
             lastRadius = radius;
+            lastVerticalScan = verticalScan;
             lastThreshold = threshold;
             lastGhostVersion = ghostVer;
             lastConfigVersion = cfgVer;
@@ -257,17 +264,17 @@ public final class LightPreviewCalculator {
     }
 
     private void recompute(ClientLevel level, BlockPos center, LightSourceInfo candidate,
-                           int radius, int threshold, String dimId, int ghostVer, boolean ghostTerrainDirty) {
+                           int radius, int verticalScan, int threshold, String dimId, int ghostVer, boolean ghostTerrainDirty) {
         worldView.level = level;
         try {
             int cx = center.getX();
             int cy = center.getY();
             int cz = center.getZ();
 
-            // Ghost sample box keeps a 4-block margin around centerPos so small crosshair moves reuse ghostLight.
-            // Crucially, ghostTicksSinceRefresh runs independently so moving the crosshair cannot starve refreshes.
-            int ghostTargetRadius = radius + 4;
+            // Ghost sample radius must cover BOTH horizontal radius AND verticalScanRange + 1 (sample above ground)
+            // plus the 4-block anchor reuse margin so vertical blocks at e.g. ±12 are never truncated when radius=4.
             int margin = 4;
+            int ghostTargetRadius = Math.max(radius, verticalScan + 1) + margin;
             boolean ghostOutOfBounds = !hasGhostAnchor
                     || Math.abs(cx - engine.getGhostOriginX()) > margin
                     || Math.abs(cy - engine.getGhostOriginY()) > margin

@@ -40,12 +40,15 @@ public final class AutoTestRunner {
     private static final String SENTINEL_FILE = ".lumenpreview_autotest";
     private static final BlockPos REFERENCE_TORCH_POS = new BlockPos(-12, -60, -2);
 
+    private String activeWorldFolder = WORLD_FOLDER;
     private boolean startedWorld = false;
     private boolean builtArena = false;
-    private boolean torchSynced = false;
+    private boolean waitingForStageSync = false;
+    private boolean postLightMarkDirtySent = false;
+    private int syncTicks = 0;
     private long stageStartGeneration = -1;
     private int stage = 0;
-    private int waitTicks = 0;
+    private int settleTicks = 0;
     private File outputDir;
 
     private AutoTestRunner() {
@@ -71,8 +74,8 @@ public final class AutoTestRunner {
             startedWorld = true;
             outputDir = new File(mc.gameDirectory, "autotest");
             outputDir.mkdirs();
-            deleteOldAutoTestWorld(mc.gameDirectory.toPath().resolve("saves").resolve(WORLD_FOLDER));
-            launchFlatTestWorld(mc);
+            activeWorldFolder = prepareSafeTestWorldFolder(mc.gameDirectory.toPath().resolve("saves"));
+            launchFlatTestWorld(mc, activeWorldFolder);
             return;
         }
 
@@ -81,8 +84,8 @@ public final class AutoTestRunner {
         }
 
         if (!builtArena) {
-            if (waitTicks < 20) {
-                waitTicks++;
+            if (settleTicks < 20) {
+                settleTicks++;
                 return;
             }
             buildTestArena(mc.getSingleplayerServer());
@@ -92,7 +95,7 @@ public final class AutoTestRunner {
             } catch (Exception ignored) {
             }
             builtArena = true;
-            waitTicks = 0;
+            settleTicks = 0;
             stage = 1;
             LumenConfig.get().mode = LumenConfig.PreviewMode.AUTO;
             LumenConfig.get().dynamicColorTemperature = false;
@@ -105,29 +108,51 @@ public final class AutoTestRunner {
             LumenClientEvents.getCalculator().getGhostLamps().clear();
             LumenClientEvents.getCalculator().markDirty();
             positionForStage(mc, 1);
+            waitingForStageSync = true;
+            postLightMarkDirtySent = false;
+            syncTicks = 0;
+            stageStartGeneration = LumenClientEvents.getCalculator().getSnapshotGeneration();
             return;
         }
 
-            // Wait until the client sees the placed reference torch light synced from the integrated server
-            if (stage == 1 && !torchSynced) {
-                int syncedLight = mc.level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, REFERENCE_TORCH_POS);
-                if (syncedLight < 13 && waitTicks < 100) {
-                    waitTicks++;
+        // Phase A: wait for server-to-client light sync, then force a post-light snapshot before settling
+        if (waitingForStageSync) {
+            syncTicks++;
+            boolean lightReady = stage != 1
+                    || (mc.level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, REFERENCE_TORCH_POS) >= 13
+                    && mc.level.getBrightness(net.minecraft.world.level.LightLayer.BLOCK, REFERENCE_TORCH_POS.offset(5, 0, 0)) >= 8);
+            if (lightReady) {
+                if (!postLightMarkDirtySent) {
+                    postLightMarkDirtySent = true;
+                    stageStartGeneration = LumenClientEvents.getCalculator().getSnapshotGeneration();
+                    LumenClientEvents.getCalculator().markDirty();
                     return;
                 }
-                torchSynced = true;
-                LumenClientEvents.getCalculator().markDirty();
-                stageStartGeneration = LumenClientEvents.getCalculator().getSnapshotGeneration();
-                waitTicks = 0;
+                if (LumenClientEvents.getCalculator().getSnapshotGeneration() > stageStartGeneration) {
+                    waitingForStageSync = false;
+                    settleTicks = 0;
+                    return;
+                }
             }
-            // Also require at least one fresh calculator snapshot after staging
-            if (stage == 1 && LumenClientEvents.getCalculator().getSnapshotGeneration() <= stageStartGeneration && waitTicks < 40) {
-                waitTicks++;
-                return;
+            if (syncTicks >= 120) {
+                LumenPreviewMod.LOGGER.error("AutoTest aborted: stage {} timed out waiting for client sync/snapshot.", stage);
+                mc.stop();
             }
+            return;
+        }
 
-        waitTicks++;
-        if (waitTicks == 24) {
+        // Phase B: fixed settle window before capturing PNG
+        settleTicks++;
+        if (settleTicks == 24) {
+            if (stage == 1) {
+                LightPreviewCalculator calc = LumenClientEvents.getCalculator();
+                if (calc.getRealSafeCount() < 150 || (calc.getRescuedByPreviewCount() + calc.getRemainingUnsafeCount()) >= 700) {
+                    LumenPreviewMod.LOGGER.error("AutoTest assertion failed at stage 1: reference torch realSafe={} (expected >=150), rescued={}, remaining={}.",
+                            calc.getRealSafeCount(), calc.getRescuedByPreviewCount(), calc.getRemainingUnsafeCount());
+                    mc.stop();
+                    return;
+                }
+            }
             String shot = switch (stage) {
                 case 1 -> "01_outdoor_day_torch.png";
                 case 2 -> "02_outdoor_day_ghost_lamps.png";
@@ -145,7 +170,11 @@ public final class AutoTestRunner {
                 return;
             }
             stage++;
-            waitTicks = 0;
+            settleTicks = 0;
+            waitingForStageSync = true;
+            postLightMarkDirtySent = false;
+            syncTicks = 0;
+            stageStartGeneration = LumenClientEvents.getCalculator().getSnapshotGeneration();
             positionForStage(mc, stage);
         }
     }
@@ -277,9 +306,9 @@ public final class AutoTestRunner {
                 msg -> LumenPreviewMod.LOGGER.info("Captured {}: {}", fileName, msg.getString()));
     }
 
-    private void launchFlatTestWorld(Minecraft mc) {
+    private void launchFlatTestWorld(Minecraft mc, String worldFolder) {
         LevelSettings settings = new LevelSettings(
-                WORLD_FOLDER,
+                worldFolder,
                 GameType.CREATIVE,
                 false,
                 Difficulty.PEACEFUL,
@@ -289,7 +318,7 @@ public final class AutoTestRunner {
         );
         WorldOptions options = new WorldOptions(123456L, false, false);
         mc.createWorldOpenFlows().createFreshLevel(
-                WORLD_FOLDER,
+                worldFolder,
                 settings,
                 options,
                 registryAccess -> registryAccess.registryOrThrow(Registries.WORLD_PRESET)
@@ -300,23 +329,26 @@ public final class AutoTestRunner {
         );
     }
 
-    private static void deleteOldAutoTestWorld(Path path) {
-        if (!Files.exists(path)) {
-            return;
+    private static String prepareSafeTestWorldFolder(Path savesDir) {
+        Path defaultDir = savesDir.resolve(WORLD_FOLDER);
+        if (!Files.exists(defaultDir)) {
+            return WORLD_FOLDER;
         }
-        // Safety guard: never recursively delete any folder that lacks our sentinel file.
-        if (!path.getFileName().toString().equals(WORLD_FOLDER) || !Files.exists(path.resolve(SENTINEL_FILE))) {
-            LumenPreviewMod.LOGGER.warn("Skipping deletion of {} because sentinel {} is missing.", path, SENTINEL_FILE);
-            return;
+        if (Files.exists(defaultDir.resolve(SENTINEL_FILE))) {
+            try (Stream<Path> walk = Files.walk(defaultDir)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            } catch (Exception ignored) {
+            }
+            return WORLD_FOLDER;
         }
-        try (Stream<Path> walk = Files.walk(path)) {
-            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (Exception ignored) {
-                }
-            });
-        } catch (Exception ignored) {
-        }
+        // Existing directory has NO sentinel — NEVER touch or overwrite it; create a fresh unique world folder.
+        String unique = WORLD_FOLDER + "_" + System.currentTimeMillis();
+        LumenPreviewMod.LOGGER.warn("Existing save {} has no {}; isolating AutoTest into {}.", defaultDir, SENTINEL_FILE, unique);
+        return unique;
     }
 }
