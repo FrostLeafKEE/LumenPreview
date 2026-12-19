@@ -1,0 +1,36 @@
+# Build & Gradle
+.gradle/
+build/
+out/
+
+# Local game runtime & test output
+run/
+run-gametest/
+logs/
+autotest/
+
+# Local machine-specific launcher scripts & raw art bundle
+Start-LumenPreview.cmd
+Start-LumenPreview.ps1
+artwork/
+
+# IDE metadata
+.idea/
+*.iml
+*.ipr
+*.iws
+.eclipse/
+.settings/
+.classpath
+.project
+.vscode/
+
+# OS & temporary files
+*.log
+*.tmp
+*.bak
+hs_err_pid*
+replay_pid*
+Thumbs.db
+Desktop.ini
+.DS_Store
