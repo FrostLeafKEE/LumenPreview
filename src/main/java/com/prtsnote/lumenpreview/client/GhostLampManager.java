@@ -31,10 +31,14 @@ import java.util.Map;
 
 /**
  * Tracks client-side pinned "ghost lamps" for multi-lamp lighting planning.
- * Zero network packets; lamps automatically clear when the player places a real light there.
  *
- * Uses SHA-256 scope digests to prevent CJK/non-ASCII world name collisions, tracks explicit
- * load state so corrupt JSON files are NEVER overwritten or deleted, and writes atomically.
+ * Safety guarantees:
+ * - SHA-256 scope digests prevent CJK/non-ASCII folder collisions.
+ * - When persistGhostLamps=false, disk files stay UNLOADED (never marked LOADED without reading).
+ *   Re-enabling persistence loads disk lamps FIRST and merges any session lamps instead of overwriting.
+ * - Corrupt JSON sets LOAD_FAILED, preserves the disk file untouched, and exposes a user warning.
+ * - Supports safe v1.0.0 legacy migration: unambiguous ASCII/MP files import automatically (leaving
+ *   originals intact), while ambiguous CJK legacy files require explicit user confirmation.
  */
 public final class GhostLampManager {
     private static final int MAX_GHOST_LAMPS = 64;
@@ -53,6 +57,13 @@ public final class GhostLampManager {
     }
 
     public record GhostLamp(BlockPos pos, int emission, int rgb) {
+    }
+
+    record ScopeDescriptor(
+            String scopeKey,
+            String legacyScopeKey,
+            boolean legacyNameAmbiguous
+    ) {
     }
 
     private static final class SavedLamp {
@@ -78,9 +89,12 @@ public final class GhostLampManager {
     private final List<LightPropagationEngine.LightSourcePoint> lightPoints = new ArrayList<>();
     private final Path storeDir;
 
-    private String currentScopeKey;
+    private ScopeDescriptor currentScope;
     private LoadState loadState = LoadState.UNLOADED;
     private boolean dirtyToSave = false;
+    private boolean notifiedLoadFailure = false;
+    private boolean notifiedAmbiguousLegacy = false;
+    private Path pendingLegacyImportFile;
     private int version = 1;
 
     public GhostLampManager() {
@@ -97,6 +111,18 @@ public final class GhostLampManager {
 
     public LoadState getLoadState() {
         return loadState;
+    }
+
+    public boolean isLoadFailed() {
+        return loadState == LoadState.LOAD_FAILED;
+    }
+
+    public Path getPendingLegacyImportFile() {
+        return pendingLegacyImportFile;
+    }
+
+    public boolean hasPendingLegacyImport() {
+        return pendingLegacyImportFile != null && Files.exists(pendingLegacyImportFile);
     }
 
     public int count() {
@@ -119,33 +145,121 @@ public final class GhostLampManager {
         return lightPoints;
     }
 
-    public void checkDimension(ClientLevel level) {
+    /**
+     * Checks world/dimension changes AND reacts if persistGhostLamps was toggled from false -> true.
+     * Returns any one-time user warning/notice translation key, or null.
+     */
+    public String checkDimensionAndPersistence(ClientLevel level) {
         if (level == null) {
             flushAndResetMemory();
-            return;
+            return null;
         }
-        String scopeKey = buildScopeKey(level);
-        if (!scopeKey.equals(currentScopeKey)) {
-            switchScope(scopeKey);
+        ScopeDescriptor next = buildScopeDescriptor(level);
+        if (currentScope == null || !next.scopeKey().equals(currentScope.scopeKey())) {
+            switchScope(next);
+        } else if (LumenConfig.get().persistGhostLamps && loadState == LoadState.UNLOADED) {
+            ensureLoadedAndMergeSession();
         }
+
+        if (loadState == LoadState.LOAD_FAILED && !notifiedLoadFailure) {
+            notifiedLoadFailure = true;
+            return "message.lumenpreview.ghost.load_failed";
+        }
+        if (hasPendingLegacyImport() && !notifiedAmbiguousLegacy) {
+            notifiedAmbiguousLegacy = true;
+            return "message.lumenpreview.ghost.legacy_ambiguous";
+        }
+        return null;
     }
 
     void switchScope(String scopeKey) {
-        if (currentScopeKey != null && dirtyToSave && loadState == LoadState.LOADED && LumenConfig.get().persistGhostLamps) {
-            saveToDisk(currentScopeKey);
+        switchScope(new ScopeDescriptor(scopeKey, null, false));
+    }
+
+    void switchScope(ScopeDescriptor nextScope) {
+        if (currentScope != null && dirtyToSave && loadState == LoadState.LOADED && LumenConfig.get().persistGhostLamps) {
+            saveToDisk(currentScope.scopeKey());
         }
-        currentScopeKey = scopeKey;
+        currentScope = nextScope;
         lamps.clear();
         lightPoints.clear();
         dirtyToSave = false;
         loadState = LoadState.UNLOADED;
+        notifiedLoadFailure = false;
+        notifiedAmbiguousLegacy = false;
+        pendingLegacyImportFile = null;
 
         if (LumenConfig.get().persistGhostLamps) {
-            loadFromDisk(scopeKey);
-        } else {
-            loadState = LoadState.LOADED;
+            loadFromDiskOrLegacy(nextScope);
         }
         version++;
+    }
+
+    /**
+     * Called when persistence is re-enabled after being disabled:
+     * reads any existing disk file FIRST and merges any in-memory session lamps on top.
+     */
+    void ensureLoadedAndMergeSession() {
+        if (currentScope == null || loadState != LoadState.UNLOADED || !LumenConfig.get().persistGhostLamps) {
+            return;
+        }
+        Map<BlockPos, GhostLamp> sessionCopy = new LinkedHashMap<>(lamps);
+        boolean hadSessionEdits = dirtyToSave || !sessionCopy.isEmpty();
+
+        lamps.clear();
+        lightPoints.clear();
+        loadFromDiskOrLegacy(currentScope);
+
+        if (!sessionCopy.isEmpty()) {
+            for (Map.Entry<BlockPos, GhostLamp> entry : sessionCopy.entrySet()) {
+                if (lamps.size() >= MAX_GHOST_LAMPS && !lamps.containsKey(entry.getKey())) {
+                    BlockPos oldest = lamps.keySet().iterator().next();
+                    lamps.remove(oldest);
+                }
+                lamps.put(entry.getKey(), entry.getValue());
+            }
+            rebuildPointList();
+            dirtyToSave = hadSessionEdits || dirtyToSave;
+        } else {
+            version++;
+        }
+
+        if (loadState == LoadState.LOADED && dirtyToSave) {
+            saveToDisk(currentScope.scopeKey());
+        }
+    }
+
+    /**
+     * Explicitly imports an ambiguous legacy v1.0.0 file (preserving the original file on disk).
+     */
+    public boolean importPendingLegacy() {
+        if (currentScope == null || !hasPendingLegacyImport()) {
+            return false;
+        }
+        List<SavedLamp> legacyList = readSavedList(pendingLegacyImportFile);
+        if (legacyList == null) {
+            return false;
+        }
+        for (SavedLamp saved : legacyList) {
+            if (saved == null) {
+                continue;
+            }
+            BlockPos pos = new BlockPos(saved.x, saved.y, saved.z);
+            if (lamps.size() >= MAX_GHOST_LAMPS && !lamps.containsKey(pos)) {
+                BlockPos oldest = lamps.keySet().iterator().next();
+                lamps.remove(oldest);
+            }
+            int em = Math.max(1, Math.min(15, saved.emission));
+            lamps.put(pos, new GhostLamp(pos, em, saved.rgb));
+        }
+        pendingLegacyImportFile = null;
+        if (loadState == LoadState.UNLOADED) {
+            loadState = LoadState.LOADED;
+        }
+        dirtyToSave = true;
+        rebuildPointList();
+        saveIfAllowed();
+        return true;
     }
 
     /**
@@ -153,6 +267,9 @@ public final class GhostLampManager {
      * @return true if pinned, false if unpinned.
      */
     public boolean toggle(BlockPos pos, int emission, int rgb) {
+        if (LumenConfig.get().persistGhostLamps && loadState == LoadState.UNLOADED) {
+            ensureLoadedAndMergeSession();
+        }
         BlockPos immutable = pos.immutable();
         boolean pinned;
         if (lamps.remove(immutable) != null) {
@@ -172,6 +289,9 @@ public final class GhostLampManager {
     }
 
     public int clear() {
+        if (LumenConfig.get().persistGhostLamps && loadState == LoadState.UNLOADED) {
+            ensureLoadedAndMergeSession();
+        }
         int removed = lamps.size();
         if (removed > 0) {
             lamps.clear();
@@ -184,14 +304,17 @@ public final class GhostLampManager {
     }
 
     public void flushAndResetMemory() {
-        if (currentScopeKey != null && dirtyToSave && loadState == LoadState.LOADED && LumenConfig.get().persistGhostLamps) {
-            saveToDisk(currentScopeKey);
+        if (currentScope != null && dirtyToSave && loadState == LoadState.LOADED && LumenConfig.get().persistGhostLamps) {
+            saveToDisk(currentScope.scopeKey());
         }
-        currentScopeKey = null;
+        currentScope = null;
         lamps.clear();
         lightPoints.clear();
         dirtyToSave = false;
         loadState = LoadState.UNLOADED;
+        notifiedLoadFailure = false;
+        notifiedAmbiguousLegacy = false;
+        pendingLegacyImportFile = null;
         version++;
     }
 
@@ -234,8 +357,8 @@ public final class GhostLampManager {
     }
 
     private void saveIfAllowed() {
-        if (currentScopeKey != null && dirtyToSave && loadState == LoadState.LOADED && LumenConfig.get().persistGhostLamps) {
-            saveToDisk(currentScopeKey);
+        if (currentScope != null && dirtyToSave && loadState == LoadState.LOADED && LumenConfig.get().persistGhostLamps) {
+            saveToDisk(currentScope.scopeKey());
         }
     }
 
@@ -267,36 +390,77 @@ public final class GhostLampManager {
         }
     }
 
-    private void loadFromDisk(String scopeKey) {
-        Path file = scopeFile(scopeKey);
-        if (!Files.exists(file)) {
+    private void loadFromDiskOrLegacy(ScopeDescriptor scope) {
+        Path file = scopeFile(scope.scopeKey());
+        if (Files.exists(file)) {
+            List<SavedLamp> list = readSavedList(file);
+            if (list == null) {
+                lamps.clear();
+                lightPoints.clear();
+                loadState = LoadState.LOAD_FAILED;
+                return;
+            }
+            populateFromList(list);
             loadState = LoadState.LOADED;
             return;
         }
+
+        // No v1.0.1 file yet — check for a legacy v1.0.0 file without deleting the original.
+        if (scope.legacyScopeKey() != null) {
+            Path legacyFile = storeDir.resolve(buildLegacyScopeFileName(scope.legacyScopeKey()));
+            if (Files.exists(legacyFile)) {
+                if (scope.legacyNameAmbiguous()) {
+                    // Do NOT silently claim an ambiguous CJK/non-ASCII legacy file!
+                    pendingLegacyImportFile = legacyFile;
+                    loadState = LoadState.LOADED;
+                    LumenPreviewMod.LOGGER.info("Detected ambiguous legacy ghost lamp file {} for {}; waiting for explicit import.",
+                            legacyFile.getFileName(), scope.scopeKey());
+                    return;
+                }
+                List<SavedLamp> legacyList = readSavedList(legacyFile);
+                if (legacyList == null) {
+                    loadState = LoadState.LOAD_FAILED;
+                    return;
+                }
+                populateFromList(legacyList);
+                loadState = LoadState.LOADED;
+                if (!lamps.isEmpty()) {
+                    // Copy-import into the new hashed file; leave legacyFile untouched on disk as backup.
+                    dirtyToSave = true;
+                    saveToDisk(scope.scopeKey());
+                }
+                return;
+            }
+        }
+
+        loadState = LoadState.LOADED;
+    }
+
+    private List<SavedLamp> readSavedList(Path file) {
         try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             List<SavedLamp> list = GSON.fromJson(reader, SAVED_LIST_TYPE);
             if (list == null) {
-                loadState = LoadState.LOAD_FAILED;
                 LumenPreviewMod.LOGGER.warn("Ghost lamp file {} returned null; preserving original file on disk.", file);
-                return;
+                return null;
             }
-            int added = 0;
-            for (SavedLamp saved : list) {
-                if (saved == null || added >= MAX_GHOST_LAMPS) {
-                    continue;
-                }
-                BlockPos pos = new BlockPos(saved.x, saved.y, saved.z);
-                int em = Math.max(1, Math.min(15, saved.emission));
-                lamps.put(pos, new GhostLamp(pos, em, saved.rgb));
-                lightPoints.add(new LightPropagationEngine.LightSourcePoint(pos.getX(), pos.getY(), pos.getZ(), em));
-                added++;
-            }
-            loadState = LoadState.LOADED;
+            return list;
         } catch (Exception e) {
-            lamps.clear();
-            lightPoints.clear();
-            loadState = LoadState.LOAD_FAILED;
             LumenPreviewMod.LOGGER.warn("Failed to parse ghost lamp file {}; preserving original file without overwriting.", file, e);
+            return null;
+        }
+    }
+
+    private void populateFromList(List<SavedLamp> list) {
+        int added = 0;
+        for (SavedLamp saved : list) {
+            if (saved == null || added >= MAX_GHOST_LAMPS) {
+                continue;
+            }
+            BlockPos pos = new BlockPos(saved.x, saved.y, saved.z);
+            int em = Math.max(1, Math.min(15, saved.emission));
+            lamps.put(pos, new GhostLamp(pos, em, saved.rgb));
+            lightPoints.add(new LightPropagationEngine.LightSourcePoint(pos.getX(), pos.getY(), pos.getZ(), em));
+            added++;
         }
     }
 
@@ -319,6 +483,25 @@ public final class GhostLampManager {
         return prefix + "_" + sha256Hex16(scopeKey) + ".json";
     }
 
+    static String buildLegacyScopeFileName(String legacyScopeKey) {
+        return legacyScopeKey.replaceAll("[^a-zA-Z0-9._-]", "_") + ".json";
+    }
+
+    static boolean isLegacyNameAmbiguous(String rawWorldName) {
+        if (rawWorldName == null || rawWorldName.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < rawWorldName.length(); i++) {
+            char c = rawWorldName.charAt(i);
+            boolean safeAscii = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!safeAscii) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static String sha256Hex16(String input) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -335,17 +518,34 @@ public final class GhostLampManager {
         }
     }
 
-    private static String buildScopeKey(ClientLevel level) {
+    private static ScopeDescriptor buildScopeDescriptor(ClientLevel level) {
         Minecraft mc = Minecraft.getInstance();
+        String dimId = level.dimension().location().toString();
         String worldId;
+        String legacyWorldId;
+        boolean ambiguous;
         IntegratedServer singleplayer = mc.getSingleplayerServer();
         if (singleplayer != null) {
             Path root = singleplayer.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
+            Path parent = root.getParent();
+            String folder = parent != null ? parent.getFileName().toString() : root.getFileName().toString();
             worldId = "sp:" + root;
+            legacyWorldId = "sp_" + folder;
+            ambiguous = isLegacyNameAmbiguous(folder);
         } else {
             ServerData server = mc.getCurrentServer();
-            worldId = server != null ? "mp:" + server.ip.trim().toLowerCase() : "unknown";
+            if (server != null) {
+                String rawIp = server.ip;
+                worldId = "mp:" + rawIp.trim().toLowerCase();
+                legacyWorldId = "mp_" + rawIp;
+                ambiguous = isLegacyNameAmbiguous(rawIp.replace(':', '_'));
+            } else {
+                worldId = "unknown";
+                legacyWorldId = null;
+                ambiguous = false;
+            }
         }
-        return worldId + "|" + level.dimension().location();
+        String legacyKey = legacyWorldId != null ? (legacyWorldId + "__" + dimId) : null;
+        return new ScopeDescriptor(worldId + "|" + dimId, legacyKey, ambiguous);
     }
 }

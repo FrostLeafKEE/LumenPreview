@@ -11,6 +11,8 @@
   "message.lumenpreview.ghost.unpinned": "Removed ghost lamp (%s active)",
   "message.lumenpreview.ghost.cleared": "Cleared %s ghost lamp(s)",
   "message.lumenpreview.ghost.need_target": "Hold a light source and look at a block first",
+  "message.lumenpreview.ghost.load_failed": "LumenPreview: Failed to read saved ghost lamps (file preserved on disk; new changes will not overwrite it)",
+  "message.lumenpreview.ghost.legacy_ambiguous": "LumenPreview: Found an ambiguous legacy ghost lamp file; import manually in Config if desired",
   "hud.lumenpreview.ghosts": "%s",
   "config.lumenpreview.title": "LumenPreview Settings",
   "config.lumenpreview.mode": "Mode",
@@ -30,5 +32,6 @@
   "config.lumenpreview.contours": "Contour Edges",
   "config.lumenpreview.hud": "Crosshair HUD",
   "config.lumenpreview.persist_ghosts": "Save Ghost Lamps",
+  "config.lumenpreview.import_legacy": "Import Legacy Ghost Lamps (Keep Original)",
   "config.lumenpreview.reset": "Reset Defaults"
 }
