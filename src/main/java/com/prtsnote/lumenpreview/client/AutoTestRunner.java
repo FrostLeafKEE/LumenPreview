@@ -22,8 +22,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
-import net.minecraftforge.event.TickEvent;
-import net.minecraftforge.eventbus.api.IEventBus;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -51,17 +50,13 @@ public final class AutoTestRunner {
         return Boolean.getBoolean("lumenpreview.autotest");
     }
 
-    public static void register(IEventBus forgeBus) {
+    public static void register() {
         AutoTestRunner runner = new AutoTestRunner();
-        forgeBus.addListener(runner::onClientTick);
+        ClientTickEvents.END_CLIENT_TICK.register(runner::onClientTick);
         LumenPreviewMod.LOGGER.info("LumenPreview AutoTest harness enabled.");
     }
 
-    private void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END) {
-            return;
-        }
-        Minecraft mc = Minecraft.getInstance();
+    private void onClientTick(Minecraft mc) {
 
         if (!startedWorld && mc.screen instanceof TitleScreen) {
             startedWorld = true;

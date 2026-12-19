@@ -10,7 +10,7 @@ import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.storage.LevelResource;
-import net.minecraftforge.fml.loading.FMLPaths;
+import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -32,7 +32,7 @@ import java.util.Map;
 public final class GhostLampManager {
     private static final int MAX_GHOST_LAMPS = 64;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final Path STORE_DIR = FMLPaths.CONFIGDIR.get().resolve("lumenpreview_ghosts");
+    private static final Path STORE_DIR = FabricLoader.getInstance().getConfigDir().resolve("lumenpreview_ghosts");
     private static final Type SAVED_LIST_TYPE = new TypeToken<List<SavedLamp>>() {
     }.getType();
 
@@ -165,7 +165,7 @@ public final class GhostLampManager {
             if (!level.hasChunkAt(pos)) {
                 continue;
             }
-            if (level.getBlockState(pos).getLightEmission(level, pos) > 0) {
+            if (level.getBlockState(pos).getLightEmission() > 0) {
                 it.remove();
                 changed = true;
             }

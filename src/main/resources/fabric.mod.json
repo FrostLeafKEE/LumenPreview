@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "lumenpreview",
+  "version": "${version}",
+  "name": "LumenPreview",
+  "description": "Client-only real-time lighting preview with smooth gradient heatmaps, contour outlines, and ghost lamp planning.",
+  "authors": ["FrostLeafKEE"],
+  "contact": {
+    "homepage": "https://www.curseforge.com/minecraft/mc-mods/lumenpreview",
+    "sources": "https://github.com/FrostLeafKEE/LumenPreview"
+  },
+  "license": "LGPL-3.0-only",
+  "icon": "logo.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.prtsnote.lumenpreview.LumenPreviewMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "minecraft": "~1.20.1",
+    "java": ">=17",
+    "fabric-api": "*"
+  }
+}
