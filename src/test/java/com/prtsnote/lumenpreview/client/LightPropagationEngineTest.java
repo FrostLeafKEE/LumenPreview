@@ -1,12 +1,17 @@
 package com.prtsnote.lumenpreview.client;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LightPropagationEngineTest {
@@ -74,7 +79,6 @@ class LightPropagationEngineTest {
     @Test
     void solidWallBlocksDirectLightAndForcesDetour() {
         MockWorld world = new MockWorld();
-        // Full 3x3 wall at x = 1 blocking direct horizontal light
         for (int y = 63; y <= 65; y++) {
             for (int z = -1; z <= 1; z++) {
                 world.addWall(1, y, z);
@@ -85,20 +89,17 @@ class LightPropagationEngineTest {
         engine.propagateCandidate(world, 0, 64, 0, 10);
 
         assertEquals(0, engine.getCandidateLight(1, 64, 0));
-        // Reaching (2,64,0) must go around the 3x3 wall: 10 -> (0,64,2)=8 -> (1,64,2)=7 -> (2,64,2)=6 -> (2,64,0)=4
         assertEquals(4, engine.getCandidateLight(2, 64, 0));
     }
 
     @Test
     void directionalOcclusionPreventsLeakThroughSlabFace() {
         MockWorld world = new MockWorld();
-        // Block edge from (0,64,0) going +X (dir 5) into (1,64,0)
         world.blockEdge(0, 64, 0, 5);
         LightPropagationEngine engine = new LightPropagationEngine();
         engine.configure(0, 64, 0, 16);
         engine.propagateCandidate(world, 0, 64, 0, 8);
 
-        // Must detour by 2 blocks instead of straight step (8 - 1 = 7)
         assertEquals(5, engine.getCandidateLight(1, 64, 0));
     }
 
@@ -111,8 +112,6 @@ class LightPropagationEngineTest {
         engine.propagateCandidate(world, 0, 64, 0, 10);
 
         assertEquals(8, engine.getCandidateLight(1, 64, 0));
-        // Air detour (0,64,1)=9 -> (1,64,1)=8 -> (2,64,1)=7 -> (2,64,0)=6 beats going straight through water (10-2-1=7 -> wait 7!)
-        // Going straight through water: 10 -> (1,64,0)=8 -> (2,64,0)=7. Should preserve the higher 7!
         assertEquals(7, engine.getCandidateLight(2, 64, 0));
     }
 
@@ -136,5 +135,62 @@ class LightPropagationEngineTest {
         engine.clearCandidate();
         assertEquals(0, engine.getCandidateLight(0, 64, 0));
         assertTrue(engine.getGhostLight(0, 64, 0) > 0);
+    }
+
+    @Test
+    void ghostLampOutsideSampleBoxStillContributesAccurately() {
+        // Review repro #3a: previewRadius=16, ghost cache sampleRadius=20, anchor X=0, lamp at X=21 (emission 14)
+        MockWorld world = new MockWorld();
+        LightPropagationEngine engine = new LightPropagationEngine();
+        engine.configureGhost(0, 64, 0, 20);
+        engine.propagateGhostSources(world, List.of(
+                new LightPropagationEngine.LightSourcePoint(21, 64, 0, 14)
+        ));
+        assertEquals(5, engine.getGhostLight(12, 64, 0));
+    }
+
+    @Test
+    void candidateLightIsNeverClippedByDisplayRadius() {
+        // Review repro #3b: display radius=4, candidate emission=14, querying Y+5 must return 9 (not 0).
+        MockWorld world = new MockWorld();
+        LightPropagationEngine engine = new LightPropagationEngine();
+        engine.configureGhost(0, 64, 0, 4);
+        engine.propagateCandidate(world, 0, 64, 0, 14);
+        assertEquals(9, engine.getCandidateLight(0, 69, 0));
+    }
+
+    @Test
+    void cjkWorldNamesProduceDistinctScopeFiles() {
+        String survival = GhostLampManager.buildScopeFileName("sp:C:/saves/生存|minecraft:overworld");
+        String creative = GhostLampManager.buildScopeFileName("sp:C:/saves/建筑|minecraft:overworld");
+        assertNotEquals(survival, creative);
+        assertTrue(survival.endsWith(".json"));
+        assertTrue(creative.endsWith(".json"));
+    }
+
+    @Test
+    void corruptGhostLampFileIsPreservedAndNotDeleted(@TempDir Path tempDir) throws Exception {
+        String scope = "sp:C:/saves/broken|minecraft:overworld";
+        GhostLampManager manager = new GhostLampManager(tempDir);
+        Path file = manager.scopeFile(scope);
+        Files.createDirectories(tempDir);
+        Files.writeString(file, "{ truncated json...", StandardCharsets.UTF_8);
+
+        manager.switchScope(scope);
+        assertEquals(GhostLampManager.LoadState.LOAD_FAILED, manager.getLoadState());
+        assertEquals(0, manager.count());
+
+        // Switching away or flushing must NOT delete or overwrite the corrupt file
+        manager.flushAndResetMemory();
+        assertTrue(Files.exists(file));
+        assertEquals("{ truncated json...", Files.readString(file, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void cameraRelativeDoubleMathPreservesWidthAtWorldBorder() {
+        double camX = 20_000_000.5;
+        float x0 = HeatmapRenderer.toRel(20_000_000.0, camX);
+        float x1 = HeatmapRenderer.toRel(20_000_001.0, camX);
+        assertEquals(1.0f, x1 - x0, 1.0e-5f);
     }
 }

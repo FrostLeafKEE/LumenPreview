@@ -15,7 +15,14 @@ import java.util.Map;
 
 public final class LumenConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final Path CONFIG_PATH = FabricLoader.getInstance().getConfigDir().resolve("lumenpreview.json");
+    private static Path configPath;
+
+    private static Path getConfigPath() {
+        if (configPath == null) {
+            configPath = FabricLoader.getInstance().getConfigDir().resolve("lumenpreview.json");
+        }
+        return configPath;
+    }
 
     private static Data data = new Data();
     private static int version = 1;
@@ -134,18 +141,19 @@ public final class LumenConfig {
     }
 
     public static void load() {
-        if (!Files.exists(CONFIG_PATH)) {
+        Path path = getConfigPath();
+        if (!Files.exists(path)) {
             data = new Data();
             sanitize();
             save();
             version++;
             return;
         }
-        try (Reader reader = Files.newBufferedReader(CONFIG_PATH)) {
+        try (Reader reader = Files.newBufferedReader(path)) {
             Data loaded = GSON.fromJson(reader, Data.class);
             data = loaded != null ? loaded : new Data();
         } catch (Exception e) {
-            LumenPreviewMod.LOGGER.warn("Failed to read {}, using defaults.", CONFIG_PATH, e);
+            LumenPreviewMod.LOGGER.warn("Failed to read {}, using defaults.", path, e);
             data = new Data();
         }
         sanitize();
@@ -153,13 +161,14 @@ public final class LumenConfig {
     }
 
     public static void save() {
+        Path path = getConfigPath();
         try {
-            Files.createDirectories(CONFIG_PATH.getParent());
-            try (Writer writer = Files.newBufferedWriter(CONFIG_PATH)) {
+            Files.createDirectories(path.getParent());
+            try (Writer writer = Files.newBufferedWriter(path)) {
                 GSON.toJson(data, writer);
             }
         } catch (IOException e) {
-            LumenPreviewMod.LOGGER.warn("Failed to save {}", CONFIG_PATH, e);
+            LumenPreviewMod.LOGGER.warn("Failed to save {}", path, e);
         }
     }
 

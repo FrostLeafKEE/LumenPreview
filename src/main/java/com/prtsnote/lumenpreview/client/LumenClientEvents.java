@@ -40,6 +40,13 @@ public final class LumenClientEvents {
             KEY_CATEGORY
     );
 
+    public static final KeyMapping KEY_OPEN_CONFIG = new KeyMapping(
+            "key." + LumenPreviewMod.MOD_ID + ".open_config",
+            InputConstants.Type.KEYSYM,
+            GLFW.GLFW_KEY_UNKNOWN,
+            KEY_CATEGORY
+    );
+
     private static final LightPreviewCalculator CALCULATOR = new LightPreviewCalculator();
 
     private LumenClientEvents() {
@@ -49,6 +56,7 @@ public final class LumenClientEvents {
         KeyBindingHelper.registerKeyBinding(KEY_TOGGLE_MODE);
         KeyBindingHelper.registerKeyBinding(KEY_PIN_GHOST);
         KeyBindingHelper.registerKeyBinding(KEY_CLEAR_GHOSTS);
+        KeyBindingHelper.registerKeyBinding(KEY_OPEN_CONFIG);
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             handleKeybinds(client);
@@ -103,6 +111,10 @@ public final class LumenClientEvents {
             return;
         }
 
+        while (KEY_OPEN_CONFIG.consumeClick()) {
+            mc.setScreen(new LumenConfigScreen(null));
+        }
+
         while (KEY_TOGGLE_MODE.consumeClick()) {
             LumenConfig.PreviewMode next = LumenConfig.cycleMode();
             CALCULATOR.markDirty();
@@ -123,7 +135,7 @@ public final class LumenClientEvents {
                 continue;
             }
             LightSourceInfo info = LightSourceDetector.detect(mc);
-            if (info == null || info.previewPos() == null) {
+            if (info == null || !info.canPinGhost()) {
                 mc.player.displayClientMessage(Component.translatable("message.lumenpreview.ghost.need_target"), true);
                 continue;
             }
